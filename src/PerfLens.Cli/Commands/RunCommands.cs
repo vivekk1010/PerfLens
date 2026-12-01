@@ -1,6 +1,7 @@
 using PerfLens.Analysis;
 using PerfLens.Browser;
 using PerfLens.Cli.Infrastructure;
+using PerfLens.Cli.Notifications;
 using PerfLens.Cli.Pipeline;
 using PerfLens.Core.Configuration;
 using PerfLens.Core.Utilities;
@@ -16,11 +17,13 @@ internal static class RunCommands
     public static async Task<int> RunAsync(string[] args, CancellationToken ct)
     {
         var a = ParsedArgs.Parse(args, new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "config", "url", "output", "baseline", "label", "iterations", "formats" }, Aliases);
+            { "config", "url", "output", "baseline", "label", "iterations", "formats", "env-file", "email-to" }, Aliases);
 
         var path = a.Get("config") ?? a.Positionals.FirstOrDefault()
                    ?? throw new UsageException("perflens run needs a config file: perflens run -c perflens.yaml");
+        EnvFile.LoadForConfig(path, a.GetAll("env-file"));
         var config = ConfigLoader.Load(path);
+        ApplyEmailOptions(config, a);
 
         if (a.Get("url") is { } url) config.Target.BaseUrl = url;
         if (a.GetInt("iterations", 1) is { } it) config.Browser.Iterations = it;
@@ -45,7 +48,8 @@ internal static class RunCommands
     public static async Task<int> QuickAsync(string[] args, CancellationToken ct)
     {
         var a = ParsedArgs.Parse(args, new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "pages", "max-pages", "iterations", "api", "output", "formats", "label" }, Aliases);
+            { "pages", "max-pages", "iterations", "api", "output", "formats", "label", "env-file", "email-to" }, Aliases);
+        EnvFile.LoadForConfig(null, a.GetAll("env-file"));
 
         var url = a.Positionals.FirstOrDefault()
                   ?? throw new UsageException("perflens quick needs a URL: perflens quick https://your-app.example.com");
@@ -80,6 +84,7 @@ internal static class RunCommands
             Label = a.Get("label"),
             Formats = ParseFormats(a.Get("formats")),
         };
+        ApplyEmailOptions(config, a);
         bool verbose = a.Has("verbose"), open = a.Has("open");
         a.EnsureNoUnknown();
         ConfigLoader.Validate(config);
@@ -112,6 +117,13 @@ internal static class RunCommands
             if (open) Opener.TryOpen(html, progress);
         }
 
+        var email = config.Notify?.Email;
+        if (email is not null && EmailNotifier.ShouldSend(email, result.Run))
+        {
+            progress.Stage("Email");
+            await EmailNotifier.SendAsync(email, result, progress, ct);
+        }
+
         if (!analysis.Passed)
         {
             if (config.Thresholds.FailOnThresholdBreach)
@@ -126,6 +138,19 @@ internal static class RunCommands
             progress.Success($"Run PASSED: score {analysis.Score:F0} ({analysis.Grade}).");
         }
         return ExitCodes.Success;
+    }
+
+    /// <summary>--email-to enables email for this run (overriding recipients); --no-email disables it; --email-draft opens an Outlook draft.</summary>
+    internal static void ApplyEmailOptions(PerfLensConfig config, ParsedArgs a)
+    {
+        var email = config.Notify.Email;
+        if (a.Get("email-to") is { } to)
+        {
+            email.Enabled = true;
+            email.To = [to];
+        }
+        if (a.Has("email-draft")) { email.Enabled = true; email.Draft = true; }
+        if (a.Has("no-email")) email.Enabled = false;
     }
 
     internal static IReadOnlyList<string>? ParseFormats(string? value) =>

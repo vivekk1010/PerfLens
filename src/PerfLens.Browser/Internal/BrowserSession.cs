@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Playwright;
 using PerfLens.Core.Abstractions;
 using PerfLens.Core.Configuration;
@@ -32,6 +33,17 @@ internal sealed class BrowserSession : IAsyncDisposable
     /// <summary>Playwright storage state (JSON) applied to every authenticated context; null = unauthenticated.</summary>
     public string? StorageState { get; set; }
 
+    /// <summary>origin → sessionStorage items captured at login; restored into every authenticated context.</summary>
+    public Dictionary<string, Dictionary<string, string>> SessionStorage { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Init script that seeds sessionStorage for the page's origin before app scripts run, without overwriting keys
+    /// the app already set (so in-page changes survive reloads like in a real tab).
+    /// </summary>
+    internal static string SessionStorageInitScript(Dictionary<string, Dictionary<string, string>> data) =>
+        "(() => { const d = " + JsonSerializer.Serialize(data) + "; const v = d[location.origin]; if (!v) return; " +
+        "try { for (const [k, val] of Object.entries(v)) if (sessionStorage.getItem(k) === null) sessionStorage.setItem(k, val); } catch (e) {} })();";
+
     public static async Task<BrowserSession> LaunchAsync(PerfLensConfig config, IProgressReporter progress, ICollection<string> warnings)
     {
         PlatformUtils.ApplyPlaywrightHostOverride();
@@ -65,6 +77,7 @@ internal sealed class BrowserSession : IAsyncDisposable
             context.SetDefaultNavigationTimeout(_config.Browser.NavigationTimeoutMs);
             context.SetDefaultTimeout(_config.Browser.NavigationTimeoutMs);
             if (_cookies.Count > 0) await context.AddCookiesAsync(_cookies);
+            if (authenticated && SessionStorage.Count > 0) await context.AddInitScriptAsync(SessionStorageInitScript(SessionStorage));
             return context;
         }
         catch
@@ -92,6 +105,62 @@ internal sealed class BrowserSession : IAsyncDisposable
             await CloseQuietlyAsync(context);
         }
         return result;
+    }
+
+    /// <summary>All cookies of the authenticated session, with domain and path (for API tests on other first-party hosts).</summary>
+    public async Task<List<CookieConfig>> GetSessionCookieJarAsync()
+    {
+        var context = await NewContextAsync();
+        try
+        {
+            return (await context.CookiesAsync())
+                .Where(c => !string.IsNullOrEmpty(c.Name))
+                .Select(c => new CookieConfig { Name = c.Name, Value = c.Value, Domain = c.Domain, Path = string.IsNullOrEmpty(c.Path) ? "/" : c.Path })
+                .ToList();
+        }
+        finally
+        {
+            await CloseQuietlyAsync(context);
+        }
+    }
+
+    /// <summary>Starts tracing on a context when browser.traceOnFailure is set; each iteration records its own chunk.</summary>
+    public async Task<bool> StartTracingAsync(IBrowserContext context)
+    {
+        if (!_config.Browser.TraceOnFailure) return false;
+        try
+        {
+            await context.Tracing.StartAsync(new TracingStartOptions { Screenshots = true, Snapshots = true, Sources = false });
+            return true;
+        }
+        catch (PlaywrightException) { return false; }
+    }
+
+    public static async Task StartChunkQuietlyAsync(IBrowserContext context)
+    {
+        try { await context.Tracing.StartChunkAsync(); }
+        catch (PlaywrightException) { }
+    }
+
+    /// <summary>Ends the current chunk; saves it under outputDirectory/traces when <paramref name="keep"/>. Returns the relative path.</summary>
+    public static async Task<string?> StopChunkAsync(IBrowserContext context, bool keep, string outputDirectory, string fileStem)
+    {
+        try
+        {
+            if (!keep)
+            {
+                await context.Tracing.StopChunkAsync();
+                return null;
+            }
+            var directory = Path.Combine(outputDirectory, "traces");
+            Directory.CreateDirectory(directory);
+            await context.Tracing.StopChunkAsync(new TracingStopChunkOptions { Path = Path.Combine(directory, fileStem + ".zip") });
+            return $"traces/{fileStem}.zip";
+        }
+        catch (Exception ex) when (ex is PlaywrightException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     internal static bool DomainMatches(string? cookieDomain, string host)

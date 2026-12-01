@@ -20,6 +20,12 @@ public sealed class BrowserRunOutput
     public string? BrowserVersion { get; set; }
     /// <summary>Cookies of the authenticated session (name=value), shared with the API load tester when enabled.</summary>
     public Dictionary<string, string> SessionCookies { get; set; } = new();
+    /// <summary>
+    /// Every cookie of the authenticated session with its domain and path, so API load tests against other
+    /// first-party hosts get the cookies the browser would send there.
+    /// </summary>
+    public List<CookieConfig> SessionCookieJar { get; set; } = new();
+    public List<JourneyResult> Journeys { get; set; } = new();
     public List<string> Warnings { get; set; } = new();
 }
 

@@ -7,7 +7,7 @@ namespace PerfLens.Load;
 public static class DiscoveredEndpointSelector
 {
     /// <summary>
-    /// Picks the most frequently observed successful same-origin GET API calls, one per normalized URL,
+    /// Picks the most frequently observed successful first-party (BaseUrl origin or target.firstPartyHosts) GET API calls, one per normalized URL,
     /// skipping endpoints that are already configured. Never selects third-party hosts.
     /// </summary>
     public static List<ApiEndpointConfig> Select(PerfLensConfig config, IEnumerable<PageResult> pages)
@@ -25,7 +25,7 @@ public static class DiscoveredEndpointSelector
         {
             if (count <= 0 || string.IsNullOrWhiteSpace(url)) return;
             if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)) return;
-            if (!UrlUtils.SameOrigin(url, baseUrl)) return;
+            if (!UrlUtils.IsFirstParty(url, baseUrl, config.Target.FirstPartyHosts)) return;
             string key = string.IsNullOrWhiteSpace(normalized) ? UrlUtils.NormalizeApiUrl(url) : normalized;
             if (!groups.TryGetValue(key, out var g))
                 groups[key] = g = new Group(key, url, order++);

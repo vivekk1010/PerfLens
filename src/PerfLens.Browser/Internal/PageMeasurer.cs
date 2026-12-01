@@ -30,41 +30,62 @@ internal sealed class PageMeasurer(BrowserSession session, PerfLensConfig config
         byte[]? screenshot = null;
         IBrowserContext? sharedContext = null;
 
+        var signedOut = SignedOutDetector.Compile(config.Auth.SignedOutUrlPatterns, target.Config?.FailIfUrlMatches);
+        var retries = Math.Max(0, Browser.RetryFailedIterations);
+        bool sharedTracing = false;
+
         try
         {
             for (var i = 0; i < warmups + measured; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 var isWarmup = i < warmups;
-                var iteration = new PageIteration { Index = i + 1, IsWarmup = isWarmup };
                 var label = isWarmup ? $"warmup {i + 1}/{warmups}" : $"iteration {i - warmups + 1}/{measured}";
-                IBrowserContext? context = null;
-                try
+                PageIteration iteration = null!;
+                for (var attempt = 0; attempt <= (isWarmup ? 0 : retries); attempt++)
                 {
-                    if (Browser.CacheMode == CacheMode.Warm)
+                    iteration = new PageIteration { Index = i + 1, IsWarmup = isWarmup, Retries = attempt };
+                    IBrowserContext? context = null;
+                    bool tracing = false;
+                    try
                     {
-                        iteration.ColdCache = sharedContext is null;
-                        sharedContext ??= await NewMeasurementContextAsync();
-                        context = sharedContext;
+                        if (Browser.CacheMode == CacheMode.Warm)
+                        {
+                            iteration.ColdCache = sharedContext is null;
+                            if (sharedContext is null)
+                            {
+                                sharedContext = await NewMeasurementContextAsync();
+                                sharedTracing = await session.StartTracingAsync(sharedContext);
+                            }
+                            context = sharedContext;
+                            tracing = sharedTracing;
+                        }
+                        else
+                        {
+                            iteration.ColdCache = true;
+                            context = await NewMeasurementContextAsync();
+                            tracing = await session.StartTracingAsync(context);
+                        }
+                        if (tracing) await BrowserSession.StartChunkQuietlyAsync(context);
+
+                        var shot = await RunIterationAsync(context, target, iteration, signedOut, captureScreenshot: !isWarmup && Browser.CaptureScreenshots, ct);
+                        if (shot is not null) screenshot = shot;
                     }
-                    else
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        iteration.ColdCache = true;
-                        context = await NewMeasurementContextAsync();
+                        ct.ThrowIfCancellationRequested();
+                        iteration.Success = false;
+                        iteration.Error ??= ErrorText.Short(ex);
+                    }
+                    finally
+                    {
+                        if (tracing && context is not null)
+                            iteration.TracePath = await BrowserSession.StopChunkAsync(context, keep: !iteration.Success, outputDirectory, $"{screenshotSlug}-{i + 1}{(attempt > 0 ? $"-retry{attempt}" : "")}");
+                        if (Browser.CacheMode == CacheMode.Cold) await BrowserSession.CloseQuietlyAsync(context);
                     }
 
-                    var shot = await RunIterationAsync(context, target, iteration, captureScreenshot: !isWarmup && Browser.CaptureScreenshots, ct);
-                    if (shot is not null) screenshot = shot;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    iteration.Success = false;
-                    iteration.Error ??= ErrorText.Short(ex);
-                }
-                finally
-                {
-                    if (Browser.CacheMode == CacheMode.Cold) await BrowserSession.CloseQuietlyAsync(context);
+                    if (iteration.Success || attempt == (isWarmup ? 0 : retries)) break;
+                    progress.Warn($"{prefix}  {label}  failed: {iteration.Error}; retrying ({attempt + 1}/{retries})");
                 }
 
                 result.Iterations.Add(iteration);
@@ -104,7 +125,8 @@ internal sealed class PageMeasurer(BrowserSession session, PerfLensConfig config
     }
 
     /// <returns>Viewport screenshot PNG when requested and the iteration succeeded.</returns>
-    private async Task<byte[]?> RunIterationAsync(IBrowserContext context, MeasurementTarget target, PageIteration iteration, bool captureScreenshot, CancellationToken ct)
+    private async Task<byte[]?> RunIterationAsync(IBrowserContext context, MeasurementTarget target, PageIteration iteration,
+        IReadOnlyList<System.Text.RegularExpressions.Regex> signedOut, bool captureScreenshot, CancellationToken ct)
     {
         IPage? page = null;
         ICDPSession? cdp = null;
@@ -125,11 +147,29 @@ internal sealed class PageMeasurer(BrowserSession session, PerfLensConfig config
                     Timeout = Browser.NavigationTimeoutMs,
                 });
                 iteration.HttpStatus = response?.Status;
+                // An error page will never show the ready selector: fail now instead of waiting out the timeout.
+                bool hasReadyCondition = !string.IsNullOrWhiteSpace(target.Config?.WaitForSelector) || !string.IsNullOrWhiteSpace(target.Config?.WaitForHiddenSelector);
+                if (response?.Status >= 400 && hasReadyCondition)
+                {
+                    iteration.WallClockMs = clock.Elapsed.TotalMilliseconds;
+                    iteration.FinalUrl = SafeUrl(page);
+                    iteration.Error = $"HTTP {response.Status}";
+                    CopyMessages(collector, iteration);
+                    return null;
+                }
                 if (!string.IsNullOrWhiteSpace(target.Config?.WaitForSelector))
                 {
                     await page.WaitForSelectorAsync(target.Config.WaitForSelector, new PageWaitForSelectorOptions
                     {
                         State = WaitForSelectorState.Visible,
+                        Timeout = Browser.NavigationTimeoutMs,
+                    });
+                }
+                if (!string.IsNullOrWhiteSpace(target.Config?.WaitForHiddenSelector))
+                {
+                    await page.Locator(target.Config.WaitForHiddenSelector).First.WaitForAsync(new LocatorWaitForOptions
+                    {
+                        State = WaitForSelectorState.Hidden,
                         Timeout = Browser.NavigationTimeoutMs,
                     });
                 }
@@ -139,19 +179,27 @@ internal sealed class PageMeasurer(BrowserSession session, PerfLensConfig config
                 ct.ThrowIfCancellationRequested();
                 iteration.WallClockMs = clock.Elapsed.TotalMilliseconds;
                 iteration.FinalUrl = SafeUrl(page);
-                iteration.Error = ErrorText.Short(ex);
+                // A ready selector that never appears is usually a bounce to the login page: say so.
+                iteration.Error = SignedOutDetector.Check(RawUrl(page), signedOut) ?? ErrorText.Short(ex);
                 CopyMessages(collector, iteration);
                 return null;
             }
             iteration.WallClockMs = clock.Elapsed.TotalMilliseconds;
             iteration.FinalUrl = SafeUrl(page);
+            if (SignedOutDetector.Check(RawUrl(page), signedOut) is { } signedOutError)
+            {
+                iteration.Error = signedOutError;
+                CopyMessages(collector, iteration);
+                return null;
+            }
 
             if (Browser.SettleMs > 0) await Task.Delay(Browser.SettleMs, ct);
             await collector.WaitForInFlightAsync(MaxInFlightWait, ct);
 
             var snapshot = await CollectMetricsAsync(page, ct);
             ApplySnapshot(iteration, snapshot);
-            var aggregation = ResourceAggregator.Build(snapshot, collector.Snapshot(), config.Target.BaseUrl, Browser.TopResources, Browser.CaptureApiCalls);
+            var aggregation = ResourceAggregator.Build(snapshot, collector.Snapshot(), config.Target.BaseUrl, Browser.TopResources, Browser.CaptureApiCalls,
+                config.Target.FirstPartyHosts);
             iteration.Resources = aggregation.Stats;
             iteration.TopResources = aggregation.TopResources;
             iteration.ApiCalls = aggregation.ApiCalls;
@@ -259,15 +307,23 @@ internal sealed class PageMeasurer(BrowserSession session, PerfLensConfig config
     {
         if (!iteration.Success)
         {
-            progress.Warn($"{prefix}  {label}  failed: {iteration.Error}");
+            var trace = iteration.TracePath is null ? "" : $" (trace: {iteration.TracePath})";
+            progress.Warn($"{prefix}  {label}  failed: {iteration.Error}{trace}");
             return;
         }
+        if (iteration.Retries > 0) progress.Info($"{prefix}  {label}  succeeded after {iteration.Retries} retr{(iteration.Retries == 1 ? "y" : "ies")}");
         var lcp = iteration.Vitals.LcpMs is { } v ? $"LCP {v.ToString("F0", CultureInfo.InvariantCulture)} ms" : "LCP n/a";
         progress.Info($"{prefix}  {label}  {lcp}");
         progress.Debug(string.Create(CultureInfo.InvariantCulture,
             $"{prefix}  {label}: status {iteration.HttpStatus?.ToString() ?? "-"}, TTFB {iteration.Timing.TtfbMs:F0} ms, " +
             $"FCP {iteration.Vitals.FcpMs:F0} ms, CLS {iteration.Vitals.Cls:F3}, TBT {iteration.Vitals.TbtMs:F0} ms, " +
             $"{iteration.Resources.TotalRequests} requests, {iteration.Resources.TransferBytes / 1024.0:F1} KB, wall {iteration.WallClockMs:F0} ms"));
+    }
+
+    private static string? RawUrl(IPage page)
+    {
+        try { return page.Url; }
+        catch (PlaywrightException) { return null; }
     }
 
     private static string? SafeUrl(IPage page)

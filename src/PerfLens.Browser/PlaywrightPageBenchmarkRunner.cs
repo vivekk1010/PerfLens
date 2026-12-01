@@ -32,14 +32,7 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
             var message = $"Could not launch {config.Browser.Engine} browser: {ErrorText.Short(ex)}";
             progress.Error(message);
             output.Warnings.Add(message);
-            output.Pages.AddRange(targets.Select(t => new PageResult
-            {
-                Name = t.Name,
-                Url = UrlUtils.RedactSecrets(t.Url),
-                Source = t.Source,
-                Depth = t.Depth,
-                Error = message,
-            }));
+            MarkAllUnavailable(config, output, targets, message);
             return output;
         }
 
@@ -58,7 +51,14 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
                     Warn(output, progress, $"Network/CPU throttling is only supported on Chromium; ignored for {config.Browser.Engine}.");
             }
 
-            await AuthenticateAsync(session, config, output, progress, ct);
+            var authError = await AuthenticateAsync(session, config, outputDirectory, output, progress, ct);
+            if (authError is not null && config.Auth.FailOnError)
+            {
+                var message = $"Authentication failed and auth.failOnError is set; nothing was measured. {authError}";
+                progress.Error(message);
+                MarkAllUnavailable(config, output, targets, message);
+                return output;
+            }
             await CollectSessionCookiesAsync(session, output, progress, ct);
 
             if (config.Crawl.Enabled)
@@ -109,9 +109,51 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
                     });
                 }
             }
+
+            if (config.Journeys.Count > 0)
+            {
+                var runner = new JourneyRunner(session, config, progress, outputDirectory);
+                var journeySlugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < config.Journeys.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var journey = config.Journeys[i];
+                    var slug = FileNames.UniqueSlug(journey.Name, journeySlugs);
+                    try
+                    {
+                        output.Journeys.Add(await runner.RunAsync(journey, i + 1, config.Journeys.Count, slug, ct));
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var error = ErrorText.Short(ex);
+                        progress.Warn($"Journey {journey.Name} could not run: {error}");
+                        output.Journeys.Add(new JourneyResult { Name = journey.Name, Description = journey.Description, Error = error });
+                    }
+                }
+            }
         }
 
         return output;
+    }
+
+    private static void MarkAllUnavailable(PerfLensConfig config, BrowserRunOutput output, List<MeasurementTarget> targets, string message)
+    {
+        output.Pages.AddRange(targets.Select(t => new PageResult
+        {
+            Name = t.Name,
+            Url = UrlUtils.RedactSecrets(t.Url),
+            Source = t.Source,
+            Depth = t.Depth,
+            Error = message,
+        }));
+        output.Journeys.AddRange(config.Journeys.Select(j => new JourneyResult
+        {
+            Name = j.Name,
+            Description = j.Description,
+            StartUrl = UrlUtils.RedactSecrets(UrlUtils.Resolve(config.Target.BaseUrl, j.StartPath)),
+            Error = message,
+        }));
     }
 
     private static List<MeasurementTarget> ConfiguredTargets(PerfLensConfig config) =>
@@ -124,34 +166,43 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
                 p))
             .ToList();
 
-    private static async Task AuthenticateAsync(BrowserSession session, PerfLensConfig config, BrowserRunOutput output, IProgressReporter progress, CancellationToken ct)
+    /// <returns>Null when authentication is fine (or not configured); otherwise why it failed.</returns>
+    private static async Task<string?> AuthenticateAsync(BrowserSession session, PerfLensConfig config, string outputDirectory,
+        BrowserRunOutput output, IProgressReporter progress, CancellationToken ct)
     {
         switch (config.Auth.Type)
         {
             case AuthType.Login:
-                session.StorageState = await LoginAuthenticator.LoginAsync(session, config, progress, output.Warnings, ct);
-                break;
+                var outcome = await LoginAuthenticator.LoginAsync(session, config, outputDirectory, progress, output.Warnings, ct);
+                session.StorageState = outcome.StorageState;
+                session.SessionStorage = outcome.SessionStorage;
+                if (!outcome.Succeeded && !config.Auth.FailOnError) Warn(output, progress, "Continuing unauthenticated (set auth.failOnError: true to stop instead).");
+                return outcome.Error;
             case AuthType.StorageState:
                 var path = config.Auth.StorageStatePath;
                 try
                 {
                     if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                        Warn(output, progress, $"Storage state file not found: '{path}'. Continuing unauthenticated.");
-                    else
                     {
-                        session.StorageState = await File.ReadAllTextAsync(path, ct);
-                        progress.Info($"Using storage state from {path}");
+                        var message = $"Storage state file not found: '{path}'.";
+                        Warn(output, progress, message + (config.Auth.FailOnError ? "" : " Continuing unauthenticated."));
+                        return message;
                     }
+                    session.StorageState = await File.ReadAllTextAsync(path, ct);
+                    progress.Info($"Using storage state from {path}");
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    Warn(output, progress, $"Could not read storage state '{path}': {ErrorText.Short(ex)}. Continuing unauthenticated.");
+                    var message = $"Could not read storage state '{path}': {ErrorText.Short(ex)}.";
+                    Warn(output, progress, message + (config.Auth.FailOnError ? "" : " Continuing unauthenticated."));
+                    return message;
                 }
                 break;
             case AuthType.Headers:
                 progress.Debug($"Sending auth headers: {string.Join(", ", config.Auth.Headers.Keys)}");
                 break;
         }
+        return null;
     }
 
     private static async Task CollectSessionCookiesAsync(BrowserSession session, BrowserRunOutput output, IProgressReporter progress, CancellationToken ct)
@@ -159,6 +210,7 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
         try
         {
             output.SessionCookies = await session.GetSessionCookiesAsync();
+            output.SessionCookieJar = await session.GetSessionCookieJarAsync();
             if (output.SessionCookies.Count > 0)
                 progress.Debug($"Session cookies: {string.Join(", ", output.SessionCookies.Keys)}");
         }

@@ -485,3 +485,9 @@ $RECYCLE.BIN/
 perflens-results/
 *.results/
 .playwright/
+
+# PerfLens local settings: app-specific configs, recipients, credentials, session state and traces
+local/
+perflens.env
+*.storage-state.json
+traces/

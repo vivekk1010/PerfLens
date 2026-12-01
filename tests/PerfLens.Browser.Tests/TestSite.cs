@@ -20,6 +20,10 @@ public sealed class TestSite : IAsyncLifetime
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=");
 
     private WebApplication? _app;
+    private static int _flakyCount;
+
+    /// <summary>Makes the next /flaky request fail (odd count) and the one after succeed.</summary>
+    public static void ResetFlaky() => Interlocked.Exchange(ref _flakyCount, 0);
 
     public string BaseUrl { get; private set; } = "";
 
@@ -89,6 +93,66 @@ public sealed class TestSite : IAsyncLifetime
                 : Results.Redirect("/login"));
 
         app.MapGet("/api/data", () => Results.Json(new { items = new[] { 1, 2, 3 } }));
+
+        // ---- Portal-like flows: sign-in → tenant selector → app with sessionStorage token, spinner and slow API ----
+        app.MapGet("/sso", () => Html("Sign in", """
+            <form method="post" action="/sso">
+              <input id="user" name="user"><input id="pass" name="pass" type="password">
+              <button id="btnLogin" type="submit">Sign in</button>
+            </form>
+            """));
+        app.MapPost("/sso", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (form["user"] != Username || form["pass"] != Password) return Html("Sign in", "<p id=\"err\">Invalid Login</p>");
+            ctx.Response.Cookies.Append(SessionCookie, "token-123", new CookieOptions { Path = "/", HttpOnly = true });
+            return Results.Redirect("/select-tenant");
+        });
+        app.MapGet("/select-tenant", () => Html("Select dealer", """
+            <form method="get" action="/go">
+              <select id="dealer" name="dealer"><option value="d1">Tenant A North</option><option value="d2">Tenant B South</option></select>
+              <button id="btnGo" type="submit">Go!</button>
+            </form>
+            """));
+        app.MapGet("/go", (HttpContext ctx) =>
+        {
+            ctx.Response.Cookies.Append("dealer", ctx.Request.Query["dealer"].ToString(), new CookieOptions { Path = "/" });
+            return Results.Redirect("/portal");
+        });
+        app.MapGet("/portal", (HttpContext ctx) => Html("Portal",
+            $"<h1 id=\"portal\">Portal</h1><p id=\"dealerName\">{ctx.Request.Cookies["dealer"]}</p>"));
+
+        // Stores an app token in sessionStorage (like an SPA that keeps its token per tab).
+        app.MapGet("/spa-login", () => Html("SPA login", """
+            <script>sessionStorage.setItem('app_token', 'tab-token-1');</script><p id="ok">token stored</p>
+            """));
+        // Without the sessionStorage token it bounces to /login (a signed-out URL).
+        app.MapGet("/spa", () => Html("SPA", """
+            <script>if (sessionStorage.getItem('app_token') !== 'tab-token-1') location.replace('/login');</script>
+            <div id="loading">Loading</div><button id="create" style="display:none">Create New</button>
+            <script>setTimeout(() => { document.getElementById('loading').remove(); document.getElementById('create').style.display = ''; }, 250);</script>
+            """));
+        app.MapGet("/workspace", () => Html("Workspace", """
+            <h1 id="ws">Workspace</h1>
+            <input id="part"><button id="lookup">Look up</button><div id="price"></div>
+            <script>
+              document.getElementById('lookup').addEventListener('click', async () => {
+                const r = await fetch('/api/slow-price?part=' + encodeURIComponent(document.getElementById('part').value));
+                const d = await r.json();
+                document.getElementById('price').innerHTML = '<span id="priceValue">' + d.price + '</span>';
+              });
+            </script>
+            """));
+        app.MapGet("/api/slow-price", async (HttpContext ctx) =>
+        {
+            await Task.Delay(300);
+            return Results.Json(new { part = ctx.Request.Query["part"].ToString(), price = 12.5 });
+        });
+
+        // Fails every odd request with 500 (for retry tests).
+        app.MapGet("/flaky", () => Interlocked.Increment(ref _flakyCount) % 2 == 1
+            ? Results.Content("<!doctype html><title>err</title>oops", "text/html", statusCode: 500)
+            : Html("Flaky", "<h1 id=\"ok\">ok</h1>"));
 
         app.MapGet("/static/site.css", (HttpContext ctx) =>
         {

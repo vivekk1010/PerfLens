@@ -56,17 +56,18 @@ public sealed class RunPipeline(
         progress.Info($"Output: {outputDir}");
 
         BrowserRunOutput? browserOutput = null;
-        if (config.Pages.Count > 0 || config.Crawl.Enabled)
+        if (config.Pages.Count > 0 || config.Journeys.Count > 0 || config.Crawl.Enabled)
         {
             progress.Stage("Measuring pages in the browser");
             var sw = Stopwatch.StartNew();
             browserOutput = await browser.RunAsync(config, outputDir, progress, ct);
             run.Pages = browserOutput.Pages;
+            run.Journeys = browserOutput.Journeys;
             run.Crawl = browserOutput.Crawl;
             run.Environment.BrowserName = browserOutput.BrowserName;
             run.Environment.BrowserVersion = browserOutput.BrowserVersion;
             run.Warnings.AddRange(browserOutput.Warnings);
-            progress.Info($"Measured {run.Pages.Count} page(s) in {sw.Elapsed.TotalSeconds:F1} s.");
+            progress.Info($"Measured {run.Pages.Count} page(s){(run.Journeys.Count > 0 ? $" and {run.Journeys.Count} journey(s)" : "")} in {sw.Elapsed.TotalSeconds:F1} s.");
         }
 
         if (config.Api.Enabled)
@@ -106,8 +107,9 @@ public sealed class RunPipeline(
     private List<ApiLoadRequest> BuildApiRequests(PerfLensConfig config, BrowserRunOutput? browserOutput, List<PageResult> pages)
     {
         var cookies = browserOutput?.SessionCookies;
+        var jar = browserOutput?.SessionCookieJar;
         var requests = config.Api.Endpoints
-            .Select(e => LoadRequestFactory.Build(config, e, EndpointSource.Configured, cookies))
+            .Select(e => LoadRequestFactory.Build(config, e, EndpointSource.Configured, cookies, jar))
             .ToList();
 
         if (config.Api.UseDiscoveredEndpoints)
@@ -115,7 +117,7 @@ public sealed class RunPipeline(
             var discovered = DiscoveredEndpointSelector.Select(config, pages);
             if (discovered.Count > 0)
                 progress.Info($"Discovered {discovered.Count} GET API endpoint(s) from page traffic: {string.Join(", ", discovered.Select(d => d.Name))}");
-            requests.AddRange(discovered.Select(e => LoadRequestFactory.Build(config, e, EndpointSource.Discovered, cookies)));
+            requests.AddRange(discovered.Select(e => LoadRequestFactory.Build(config, e, EndpointSource.Discovered, cookies, jar)));
         }
         return requests;
     }
@@ -166,8 +168,9 @@ public sealed class RunPipeline(
         {
             ["Base URL"] = c.Target.BaseUrl,
             ["Configured pages"] = c.Pages.Count.ToString(CultureInfo.InvariantCulture),
+            ["Journeys"] = c.Journeys.Count == 0 ? "none" : string.Join(", ", c.Journeys.Select(j => $"{j.Name} ({j.Iterations}x)")),
             ["Crawl"] = c.Crawl.Enabled ? $"on (depth {c.Crawl.MaxDepth}, max {c.Crawl.MaxPages} pages)" : "off",
-            ["Authentication"] = c.Auth.Type.ToString(),
+            ["Authentication"] = c.Auth.Type.ToString() + (c.Auth.FailOnError ? " (fail on error)" : ""),
             ["Browser"] = $"{b.Engine}{(b.Headless ? " (headless)" : " (headed)")}",
             ["Iterations"] = $"{b.Iterations} measured + {b.WarmupIterations} warm-up per page",
             ["Cache mode"] = b.CacheMode == CacheMode.Cold ? "Cold (fresh context per iteration)" : "Warm (context reused per page)",

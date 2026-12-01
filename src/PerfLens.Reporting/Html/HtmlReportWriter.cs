@@ -47,6 +47,7 @@ public sealed partial class HtmlReportWriter : IReportWriter
         AppendSettings(sb, ctx);
         AppendOverview(sb, ctx);
         AppendPages(sb, ctx);
+        if (ctx.HasJourneys) AppendJourneys(sb, ctx);
         if (ctx.HasApi) AppendApi(sb, ctx);
         AppendThresholds(sb, ctx);
         AppendFindings(sb, ctx);
@@ -67,6 +68,7 @@ public sealed partial class HtmlReportWriter : IReportWriter
     private static void AppendNav(StringBuilder sb, RenderContext ctx)
     {
         var items = new List<(string Id, string Label)> { ("summary", "Summary"), ("settings", "Settings"), ("overview", "Overview"), ("pages", "Pages") };
+        if (ctx.HasJourneys) items.Add(("journeys", "Journeys"));
         if (ctx.HasApi) items.Add(("api", "API"));
         items.Add(("thresholds", "Thresholds"));
         items.Add(("findings", "Findings"));
@@ -160,6 +162,7 @@ public sealed partial class HtmlReportWriter : IReportWriter
         public List<PageView> Pages { get; }
         public IReadOnlyDictionary<PageResult, string> Screenshots { get; }
         public bool HasApi => Run.Api?.Endpoints.Count > 0;
+        public bool HasJourneys => Run.Journeys?.Count > 0;
         public bool HasRegressions => Run.Analysis?.Regressions.Count > 0;
         public bool HasCrawl => Run.Crawl != null;
         public string StatLabel => Statistic switch { "median" or "p50" => "median (p50)", "avg" => "mean", _ => Statistic };

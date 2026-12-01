@@ -1,0 +1,88 @@
+# Template for an enterprise single-page app behind a portal sign-in (see docs/DETAILS.md §21).
+# Copy it to a gitignored folder (e.g. local/) before filling in real hosts, ids or selectors.
+#
+#   perflens validate -c local/my-app.yaml --env-file local/my-app.env
+#   perflens run -c local/my-app.yaml --headed        # first run: watch the login
+name: My SPA (staging)
+
+target:
+  baseUrl: https://app.example.com
+  firstPartyHosts: ["*.example.com"]          # portal, app and API hosts of the same product
+
+auth:
+  type: Login
+  failOnError: true                           # never measure the sign-in page by accident
+  captureSessionStorage: true                 # SPA keeps its token in sessionStorage
+  signedOutUrlPatterns: ["(?i)/signin", "(?i)/login"]
+  login:
+    url: https://portal.example.com/signin
+    timeoutMs: 120000
+    steps:
+      - { action: Fill, selector: "#username", value: "${ENV:APP_USER}" }
+      - { action: Fill, selector: "#password", value: "${ENV:APP_PASSWORD}" }
+      - { action: Click, selector: "button[type=submit]" }
+      - { action: SelectOption, selector: "#tenant", value: "${APP_TENANT:-Demo}", optional: true }
+      - { action: Click, selector: "#continue", when: "#continue", whenTimeoutMs: 10000 }
+      - { action: Goto, value: /app/ }
+      # The app host may ask to sign in again: these run only when the form is shown.
+      - { action: Fill, selector: "#username", value: "${ENV:APP_USER}", when: "#username", whenTimeoutMs: 10000 }
+      - { action: Fill, selector: "#password", value: "${ENV:APP_PASSWORD}", when: "#password", whenTimeoutMs: 2000 }
+      - { action: Click, selector: "button[type=submit]", when: "button[type=submit]", whenTimeoutMs: 2000 }
+    successSelector: 'role=button[name="Create New"]'
+
+pages:
+  - name: Dashboard
+    path: /app/
+    waitForSelector: 'role=button[name="Create New"]'
+    waitForHiddenSelector: 'text="Loading"'
+    thresholds: { readyMs: 5000 }
+  - name: Record details
+    path: /app/records/${RECORD_ID:-00000000-0000-0000-0000-000000000000}
+    waitForSelector: '[data-testid="record-header"]'
+
+journeys:
+  - name: Search and open
+    description: Read-only flow; nothing is saved.
+    startPath: /app/
+    waitForSelector: 'role=button[name="Create New"]'
+    iterations: 3
+    steps:
+      - name: Search
+        measure: true
+        action: Type
+        selector: "#search"
+        value: "ACME"
+        delayMs: 50
+        waitForSelector: ".result-row"
+        waitForHiddenSelector: ".spinner"
+        maxMs: 3000
+      - name: Open first result
+        measure: true
+        action: Click
+        selector: ".result-row >> nth=0"
+        waitForUrl: "/records/"
+        waitForSelector: '[data-testid="record-header"]'
+        maxMs: 4000
+
+crawl: { enabled: false }
+
+browser:
+  iterations: 5
+  navigationTimeoutMs: 60000
+  settleMs: 2000
+  traceOnFailure: true
+  retryFailedIterations: 1
+
+api: { enabled: false }
+
+thresholds:
+  pageStatistic: p75
+  failOnThresholdBreach: true
+
+notify:
+  email:
+    enabled: true
+    to: ["${PERFLENS_EMAIL_TO:-}"]            # set PERFLENS_EMAIL_TO in perflens.env next to this file
+    transport: Auto
+    when: Always
+    attach: [html, md]

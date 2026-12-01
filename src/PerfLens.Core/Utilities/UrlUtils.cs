@@ -33,6 +33,43 @@ public static partial class UrlUtils
         string.Equals(ua.Scheme, ub.Scheme, StringComparison.OrdinalIgnoreCase) &&
         string.Equals(ua.Host, ub.Host, StringComparison.OrdinalIgnoreCase) && ua.Port == ub.Port;
 
+    /// <summary>
+    /// True when <paramref name="url"/> is same-origin with <paramref name="baseUrl"/> or its host matches one of
+    /// <paramref name="firstPartyHosts"/>: an exact host ("api.example.com"), a wildcard ("*.example.com", which also
+    /// matches "example.com") or an origin ("https://api.example.com:8443", which must match scheme and port too).
+    /// </summary>
+    public static bool IsFirstParty(string url, string baseUrl, IEnumerable<string>? firstPartyHosts)
+    {
+        if (SameOrigin(url, baseUrl)) return true;
+        if (firstPartyHosts is null || !TryHttpUri(url, out var u)) return false;
+        foreach (var raw in firstPartyHosts)
+        {
+            var entry = raw?.Trim();
+            if (string.IsNullOrEmpty(entry)) continue;
+            if (entry.Contains("://", StringComparison.Ordinal))
+            {
+                if (SameOrigin(url, entry)) return true;
+                continue;
+            }
+            if (HostMatches(u.Host, entry)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Exact host or "*.domain" wildcard (the wildcard also matches the bare domain). Case-insensitive.</summary>
+    public static bool HostMatches(string host, string pattern)
+    {
+        if (string.IsNullOrEmpty(host) || string.IsNullOrWhiteSpace(pattern)) return false;
+        pattern = pattern.Trim();
+        if (pattern.StartsWith("*.", StringComparison.Ordinal))
+        {
+            var domain = pattern[2..];
+            return host.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+        }
+        return host.Equals(pattern, StringComparison.OrdinalIgnoreCase);
+    }
+
     [GeneratedRegex(@"^(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24,})$")]
     private static partial Regex IdSegment();
 

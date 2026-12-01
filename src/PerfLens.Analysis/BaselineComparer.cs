@@ -12,7 +12,7 @@ public static class BaselineComparer
     private static readonly (string Metric, double MinAbsChange)[] PageMetrics =
     [
         (MetricNames.Ttfb, 20), (MetricNames.Fcp, 20), (MetricNames.Lcp, 20), (MetricNames.Tbt, 20),
-        (MetricNames.Load, 20), (MetricNames.TransferKb, 20), (MetricNames.Requests, 2), (MetricNames.Cls, 0.02),
+        (MetricNames.Load, 20), (MetricNames.WallClock, 20), (MetricNames.TransferKb, 20), (MetricNames.Requests, 2), (MetricNames.Cls, 0.02),
     ];
 
     public static List<RegressionEntry> Compare(AnalysisContext ctx, RunResult baseline)
@@ -32,6 +32,26 @@ public static class BaselineComparer
                 var previous = ctx.Stat(basePage, metric);
                 if (current is null || previous is null) continue;
                 Add(entries, ctx.TolerancePct, "page", page.Name, metric, previous.Value, current.Value, guard, lowerIsWorse: false);
+            }
+        }
+
+        var baselineJourneys = (baseline.Journeys ?? []).Where(j => j is not null)
+            .GroupBy(j => j.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var journey in ctx.Journeys)
+        {
+            if (!baselineJourneys.TryGetValue(journey.Name, out var baseJourney)) continue;
+            baseJourney.Summary ??= JourneySummarizer.Summarize(baseJourney);
+            if (AnalysisContext.IsUnavailable(journey) || AnalysisContext.IsUnavailable(baseJourney)) continue;
+            Add(entries, ctx.TolerancePct, "journey", journey.Name, "total_ms",
+                StatReader.Get(baseJourney.Summary.Total, ctx.Statistic), StatReader.Get(journey.Summary!.Total, ctx.Statistic), 50, false);
+            foreach (var step in journey.Summary.Steps)
+            {
+                var previous = JourneySummarizer.StepStat(baseJourney, step.Name, ctx.Statistic);
+                var current = JourneySummarizer.StepStat(journey, step.Name, ctx.Statistic);
+                if (previous is null || current is null) continue;
+                Add(entries, ctx.TolerancePct, "journey", $"{journey.Name} › {step.Name}", "step_ms", previous.Value, current.Value, 50, false);
             }
         }
 

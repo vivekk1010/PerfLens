@@ -11,8 +11,36 @@ public static class ThresholdEvaluator
     {
         var results = new List<ThresholdResult>();
         foreach (var page in ctx.Pages) EvaluatePage(ctx, page, results);
+        foreach (var journey in ctx.Journeys) EvaluateJourney(ctx, journey, results);
         foreach (var endpoint in ctx.Endpoints) EvaluateEndpoint(ctx, endpoint, results);
         return results;
+    }
+
+    /// <summary>Availability (every measured iteration must succeed) plus each measured step's maxMs.</summary>
+    private static void EvaluateJourney(AnalysisContext ctx, JourneyResult journey, List<ThresholdResult> results)
+    {
+        var summary = journey.Summary;
+        double rate = AnalysisContext.IsUnavailable(journey) ? 0 : (summary?.SuccessRatePct ?? 0) / 100;
+        results.Add(new ThresholdResult
+        {
+            Scope = "journey", Target = journey.Name, Metric = Availability, Statistic = "rate",
+            Actual = Math.Round(rate, 3), Limit = 1, Passed = rate >= 1,
+        });
+        if (summary is null || AnalysisContext.IsUnavailable(journey)) return;
+
+        var config = (ctx.Config.Journeys ?? []).FirstOrDefault(j => string.Equals(j.Name, journey.Name, StringComparison.OrdinalIgnoreCase));
+        if (config is null) return;
+        foreach (var step in config.Steps.Where(s => s.Measure && s.MaxMs is not null))
+        {
+            var stats = summary.Steps.FirstOrDefault(s => string.Equals(s.Name, step.Name, StringComparison.OrdinalIgnoreCase))?.Duration;
+            if (stats is null || stats.Count == 0) continue;
+            var actual = StatReader.Get(stats, ctx.Statistic);
+            results.Add(new ThresholdResult
+            {
+                Scope = "journey", Target = $"{journey.Name} › {step.Name}", Metric = "step_ms", Statistic = ctx.Statistic,
+                Actual = actual, Limit = step.MaxMs!.Value, Passed = actual <= step.MaxMs.Value,
+            });
+        }
     }
 
     private static void EvaluatePage(AnalysisContext ctx, PageResult page, List<ThresholdResult> results)
@@ -29,6 +57,7 @@ public static class ThresholdEvaluator
             (MetricNames.Cls, t.Cls, ctx.Statistic),
             (MetricNames.Tbt, t.TbtMs, ctx.Statistic),
             (MetricNames.Load, t.LoadMs, ctx.Statistic),
+            (MetricNames.WallClock, t.ReadyMs, ctx.Statistic),
             (MetricNames.TransferKb, t.PageWeightKb, ctx.Statistic),
             (MetricNames.Requests, t.RequestCount, ctx.Statistic),
             (MetricNames.ConsoleErrors, t.MaxConsoleErrors, "max"),

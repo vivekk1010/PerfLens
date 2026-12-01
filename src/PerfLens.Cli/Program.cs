@@ -33,11 +33,16 @@ namespace PerfLens.Cli
                   --no-api | --no-crawl    Skip API load tests / crawling
                   --formats html,json,md,csv
                   --open                   Open the HTML report when done
+                  --env-file <path>        Load KEY=VALUE variables (repeatable; perflens.env next to the config loads automatically)
+                  --email-to "a@x;b@y"     Email the run report to these recipients (overrides notify.email.to)
+                  --email-draft            Open the email as an Outlook draft instead of sending it
+                  --no-email               Do not send the report email for this run
                   -v, --verbose            Detailed progress
               perflens quick <url> [--pages /,/about] [--crawl] [--max-pages n] [--iterations n] [--api /api/x]... [-o dir]
               perflens init [path] [--force]              Write a commented starter config (default perflens.yaml)
-              perflens validate -c <config>               Validate a config and print what will run
+              perflens validate -c <config> [--env-file f]  Validate a config and print what will run
               perflens report <results.json> [-o dir] [--formats ...] [--open]   Re-render reports
+              perflens email <run dir|results.json> [-c config] [--to "a@x;b@y"] [--draft] [--preview f.html]   Email an existing run's report
               perflens install-browsers [chromium|firefox|webkit|all] [--with-deps]
               perflens doctor                             Check the installation
               perflens --version | --help
@@ -95,6 +100,7 @@ namespace PerfLens.Cli
                     "init" => UtilityCommands.Init(rest),
                     "validate" => UtilityCommands.Validate(rest),
                     "report" => await UtilityCommands.ReportAsync(rest, ct),
+                    "email" => await UtilityCommands.EmailAsync(rest, ct),
                     "install-browsers" => UtilityCommands.InstallBrowsers(rest),
                     "doctor" => await UtilityCommands.DoctorAsync(),
                     _ => throw new UsageException($"Unknown command '{args[0]}'. Run 'perflens --help'."),

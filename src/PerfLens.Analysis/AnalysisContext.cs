@@ -27,6 +27,7 @@ public sealed class AnalysisContext
     public double TolerancePct { get; }
 
     public IReadOnlyList<PageResult> Pages => (Run.Pages ?? []).Where(p => p is not null).ToList();
+    public IReadOnlyList<JourneyResult> Journeys => (Run.Journeys ?? []).Where(j => j is not null).ToList();
     public IReadOnlyList<EndpointLoadResult> Endpoints => (Run.Api?.Endpoints ?? []).Where(e => e is not null).ToList();
 
     /// <summary>Page has an error or no measured iterations.</summary>
@@ -56,6 +57,7 @@ public sealed class AnalysisContext
             Cls = local.Cls ?? global.Cls,
             TbtMs = local.TbtMs ?? global.TbtMs,
             LoadMs = local.LoadMs ?? global.LoadMs,
+            ReadyMs = local.ReadyMs ?? global.ReadyMs,
             PageWeightKb = local.PageWeightKb ?? global.PageWeightKb,
             RequestCount = local.RequestCount ?? global.RequestCount,
             MaxConsoleErrors = local.MaxConsoleErrors ?? global.MaxConsoleErrors,
@@ -97,7 +99,12 @@ public sealed class AnalysisContext
     public static long Size(ResourceEntry r) => r.TransferBytes > 0 ? r.TransferBytes : r.DecodedBytes;
 
     public bool IsSameOrigin(PageResult page, string url) =>
-        UrlUtils.SameOrigin(url, page.Url) || (!string.IsNullOrEmpty(Run.BaseUrl) && UrlUtils.SameOrigin(url, Run.BaseUrl));
+        UrlUtils.SameOrigin(url, page.Url) ||
+        (!string.IsNullOrEmpty(Run.BaseUrl) && UrlUtils.IsFirstParty(url, Run.BaseUrl, Config.Target?.FirstPartyHosts));
+
+    /// <summary>Journey has an error or no successful measured iteration.</summary>
+    public static bool IsUnavailable(JourneyResult journey) =>
+        journey.Error is not null || (journey.Summary?.MeasuredIterations ?? journey.MeasuredIterations.Count()) == 0;
 
     public static string ShortUrl(string url)
     {

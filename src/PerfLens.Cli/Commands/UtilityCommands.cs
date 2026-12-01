@@ -30,16 +30,70 @@ internal static class UtilityCommands
 
     public static int Validate(string[] args)
     {
-        var a = ParsedArgs.Parse(args, new HashSet<string> { "config" }, new Dictionary<char, string> { ['c'] = "config" });
+        var a = ParsedArgs.Parse(args, new HashSet<string> { "config", "env-file" }, new Dictionary<char, string> { ['c'] = "config" });
         var path = a.Get("config") ?? a.Positionals.FirstOrDefault() ?? throw new UsageException("perflens validate -c <config>");
+        var envFiles = a.GetAll("env-file");
         a.EnsureNoUnknown();
 
+        var loaded = EnvFile.LoadForConfig(path, envFiles);
+        if (loaded.Count > 0) Console.WriteLine($"Loaded {loaded.Count} variable(s) from env file(s): {string.Join(", ", loaded)}");
         var config = ConfigLoader.Load(path);
         Console.WriteLine($"Config '{path}' is valid: {config.Name}");
         foreach (var (k, v) in RunPipeline.DescribeSettings(config)) Console.WriteLine($"  {k,-20} {v}");
         foreach (var p in config.Pages) Console.WriteLine($"  page  {p.Name,-24} {UrlUtils.Resolve(config.Target.BaseUrl, p.Path)}");
+        foreach (var j in config.Journeys)
+            Console.WriteLine($"  journey {j.Name,-22} {UrlUtils.Resolve(config.Target.BaseUrl, j.StartPath)} ({j.Steps.Count} steps, {j.Steps.Count(s => s.Measure)} measured, {j.Iterations}x)");
         if (config.Api.Enabled)
             foreach (var e in config.Api.Endpoints) Console.WriteLine($"  api   {e.Name,-24} {e.Method.ToUpperInvariant()} {UrlUtils.Resolve(config.Target.BaseUrl, e.Url)}");
+        if (config.Notify.Email is { Enabled: true } email)
+        {
+            var to = Notifications.EmailNotifier.SplitAddresses(email.To);
+            Console.WriteLine($"  email {(to.Count == 0 ? "(no recipients set)" : string.Join("; ", to))} via {email.Transport}, when {email.When}{(email.Draft ? ", draft" : "")}");
+        }
+        return ExitCodes.Success;
+    }
+
+    /// <summary>perflens email &lt;run folder | results.json&gt; [-c config] [--to ...] [--draft] [--env-file f]: email an existing run's report.</summary>
+    public static async Task<int> EmailAsync(string[] args, CancellationToken ct)
+    {
+        var a = ParsedArgs.Parse(args, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "config", "to", "env-file", "preview" },
+            new Dictionary<char, string> { ['c'] = "config" });
+        var target = a.Positionals.FirstOrDefault() ?? throw new UsageException("perflens email <run folder | results.json> [-c config] [--to \"a@x;b@y\"] [--draft]");
+        var configPath = a.Get("config");
+        var to = a.Get("to");
+        bool draft = a.Has("draft"), verbose = a.Has("verbose");
+        var envFiles = a.GetAll("env-file");
+        var preview = a.Get("preview");
+        a.EnsureNoUnknown();
+
+        EnvFile.LoadForConfig(configPath, envFiles);
+        var email = configPath is null ? new EmailConfig() : ConfigLoader.Load(configPath).Notify.Email;
+        email.Enabled = true;
+        if (to is not null) email.To = [to];
+        else if (email.To.Count == 0 || Notifications.EmailNotifier.SplitAddresses(email.To).Count == 0)
+            email.To = [Environment.GetEnvironmentVariable("PERFLENS_EMAIL_TO") ?? ""];
+        if (draft) email.Draft = true;
+
+        var resultsPath = Directory.Exists(target) ? Path.Combine(target, "results.json") : target;
+        var run = await ResultsStore.LoadAsync(resultsPath, ct);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(resultsPath))!;
+        var files = Directory.EnumerateFiles(directory).Where(f => !f.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)).ToList();
+        var progress = new ConsoleProgressReporter(verbose);
+        var pipelineResult = new PipelineResult { Run = run, OutputDirectory = directory, Files = files };
+        if (preview is not null)
+        {
+            // Write what would be sent, send nothing.
+            var (attachments, omitted) = Notifications.EmailNotifier.CollectAttachments(email, pipelineResult);
+            var html = EmailReportBuilder.Html(run, directory, attachments.Select(Path.GetFileName).ToList()!, omitted);
+            var subject = EmailReportBuilder.Subject(run, email.SubjectPrefix);
+            await File.WriteAllTextAsync(preview, html.Replace("<body", $"<!-- Subject: {System.Net.WebUtility.HtmlEncode(subject)} -->\n<body"), new System.Text.UTF8Encoding(false), ct);
+            progress.Info($"Subject: {subject}");
+            progress.Info($"To: {string.Join("; ", Notifications.EmailNotifier.SplitAddresses(email.To))}");
+            progress.Info($"Attachments: {string.Join(", ", attachments.Select(Path.GetFileName))}");
+            progress.Success($"Email preview written to {Path.GetFullPath(preview)} (nothing sent).");
+            return ExitCodes.Success;
+        }
+        await Notifications.EmailNotifier.SendAsync(email, pipelineResult, progress, ct);
         return ExitCodes.Success;
     }
 

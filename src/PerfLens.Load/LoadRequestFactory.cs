@@ -16,7 +16,8 @@ public static class LoadRequestFactory
         PerfLensConfig config,
         ApiEndpointConfig endpoint,
         EndpointSource source,
-        IReadOnlyDictionary<string, string>? sessionCookies)
+        IReadOnlyDictionary<string, string>? sessionCookies,
+        IReadOnlyList<CookieConfig>? sessionCookieJar = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(endpoint);
@@ -38,10 +39,20 @@ public static class LoadRequestFactory
             if (!CookieMatches(c, endpointUri, target.BaseUrl)) continue;
             cookies[c.Name] = c.Value;
         }
-        if (config.Auth.ShareCookiesWithApi && sessionCookies is not null && UrlUtils.SameOrigin(absoluteUrl, target.BaseUrl))
+        if (config.Auth.ShareCookiesWithApi && UrlUtils.IsFirstParty(absoluteUrl, target.BaseUrl, target.FirstPartyHosts))
         {
-            foreach (var (name, value) in sessionCookies)
-                if (!string.IsNullOrEmpty(name)) cookies[name] = value;
+            if (sessionCookieJar is { Count: > 0 })
+            {
+                // Send what the browser would send to this host and path (cookies of other hosts stay out).
+                foreach (var c in sessionCookieJar.OrderBy(c => c.Path?.Length ?? 0))
+                    if (!string.IsNullOrEmpty(c.Name) && !string.IsNullOrWhiteSpace(c.Domain) && CookieMatches(c, endpointUri, target.BaseUrl))
+                        cookies[c.Name] = c.Value;
+            }
+            else if (sessionCookies is not null && UrlUtils.SameOrigin(absoluteUrl, target.BaseUrl))
+            {
+                foreach (var (name, value) in sessionCookies)
+                    if (!string.IsNullOrEmpty(name)) cookies[name] = value;
+            }
         }
 
         return new ApiLoadRequest

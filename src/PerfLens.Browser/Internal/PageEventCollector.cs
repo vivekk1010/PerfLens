@@ -70,6 +70,9 @@ internal sealed class PageEventCollector : IDisposable
     public IReadOnlyList<string> ConsoleErrors => _consoleErrors.ToList();
     public IReadOnlyList<string> PageErrors => _pageErrors.ToList();
 
+    /// <summary>Sequence number of the latest observed request; requests after a mark belong to what followed it.</summary>
+    public long CurrentSequence => Interlocked.Read(ref _sequence);
+
     public int InFlightCount => _records.Values.Count(r => !r.Finished && !r.Failed);
 
     /// <summary>Waits (bounded) until every observed request finished or failed.</summary>

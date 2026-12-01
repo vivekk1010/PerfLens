@@ -15,6 +15,8 @@ public static class FindingRules
     [
         new PageUnavailableRule(),
         new PageIterationFailuresRule(),
+        new JourneyFailuresRule(),
+        new JourneySlowStepRule(),
         new VitalRatingRule(),
         new SlowServerRule(),
         new HeavyPageRule(),

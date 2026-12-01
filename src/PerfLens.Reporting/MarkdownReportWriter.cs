@@ -22,6 +22,13 @@ public sealed class MarkdownReportWriter : IReportWriter
         return [path];
     }
 
+    private static double StatOf(MetricStats? stats, string statistic)
+    {
+        if (stats is null || stats.Count == 0) return double.NaN;
+        try { return Core.Statistics.Stats.Get(stats, statistic); }
+        catch (ArgumentException) { return stats.P75; }
+    }
+
     internal static string Render(RunResult run)
     {
         var sb = new StringBuilder();
@@ -89,6 +96,35 @@ public sealed class MarkdownReportWriter : IReportWriter
             }
         }
         sb.AppendLine();
+
+        if (run.Journeys?.Count > 0)
+        {
+            sb.Append("## Journeys (").Append(stat).AppendLine(")").AppendLine();
+            foreach (var j in run.Journeys)
+            {
+                var js = j.Summary;
+                var status = j.Error is not null || js is not { MeasuredIterations: > 0 } ? "❌ failed"
+                    : js.FailedIterations > 0 ? $"⚠️ {js.FailedIterations} failed" : "✅ completed";
+                sb.Append("### ").Append(Esc(j.Name)).Append(" — ").AppendLine(status).AppendLine();
+                if (js is { MeasuredIterations: > 0 })
+                {
+                    sb.Append("Success rate ").Append(Fmt.Pct(js.SuccessRatePct)).Append(", total ").Append(Fmt.Ms(StatOf(js.Total, stat)))
+                      .Append(", start page ready ").Append(Fmt.Ms(StatOf(js.Start, stat))).AppendLine(".").AppendLine();
+                    if (js.Steps.Count > 0)
+                    {
+                        sb.AppendLine("| Step | " + Esc(stat) + " | p95 | Max | Samples | Requests |").AppendLine("|---|---:|---:|---:|---:|---:|");
+                        foreach (var st in js.Steps)
+                            sb.Append("| ").Append(Esc(st.Name)).Append(" | ").Append(Fmt.Ms(StatOf(st.Duration, stat))).Append(" | ").Append(Fmt.Ms(st.Duration.P95))
+                              .Append(" | ").Append(Fmt.Ms(st.Duration.Max)).Append(" | ").Append(st.Duration.Count).Append(" | ").Append(Fmt.Num(st.AvgRequests, "0.#")).AppendLine(" |");
+                        sb.AppendLine();
+                    }
+                }
+                if (j.Error is not null) sb.Append("- ⚠️ ").AppendLine(Esc(j.Error));
+                foreach (var f in j.Iterations.Where(i => !i.IsWarmup && !i.Success).Take(5))
+                    sb.Append("- ⚠️ iteration ").Append(f.Index).Append(" failed at **").Append(Esc(f.FailedStep ?? "?")).Append("**: ").AppendLine(Esc(f.Error ?? ""));
+                sb.AppendLine();
+            }
+        }
 
         if (run.Api?.Endpoints.Count > 0)
         {

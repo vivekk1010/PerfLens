@@ -10,11 +10,64 @@ public sealed class PerfLensConfig
     public TargetConfig Target { get; set; } = new();
     public AuthConfig Auth { get; set; } = new();
     public List<PageConfig> Pages { get; set; } = new();
+    /// <summary>Scripted multi-step user flows; each measured step is timed separately.</summary>
+    public List<JourneyConfig> Journeys { get; set; } = new();
     public CrawlConfig Crawl { get; set; } = new();
     public BrowserConfig Browser { get; set; } = new();
     public ApiLoadConfig Api { get; set; } = new();
     public ThresholdsConfig Thresholds { get; set; } = new();
     public OutputConfig Output { get; set; } = new();
+    public NotifyConfig Notify { get; set; } = new();
+}
+
+public sealed class NotifyConfig
+{
+    public EmailConfig Email { get; set; } = new();
+}
+
+public enum EmailTransport
+{
+    /// <summary>Outlook desktop when available (Windows or WSL), otherwise SMTP when smtp.host is set.</summary>
+    Auto,
+    /// <summary>The signed-in Outlook desktop app via COM; no password needed. Works from Windows and WSL.</summary>
+    Outlook,
+    Smtp,
+}
+
+public enum NotifyWhen { Always, OnFailure, OnSuccess }
+
+/// <summary>Emails a run summary with the reports attached once the run finished.</summary>
+public sealed class EmailConfig
+{
+    public bool Enabled { get; set; }
+    /// <summary>Recipients; entries may hold several addresses separated by ';' or ','. Use ${ENV:NAME} to keep addresses out of the config.</summary>
+    public List<string> To { get; set; } = new();
+    public List<string> Cc { get; set; } = new();
+    /// <summary>Sender address; required for SMTP, ignored by Outlook (sends as the signed-in account).</summary>
+    public string? From { get; set; }
+    public EmailTransport Transport { get; set; } = EmailTransport.Auto;
+    public NotifyWhen When { get; set; } = NotifyWhen.Always;
+    /// <summary>Outlook only: open the message for review instead of sending it.</summary>
+    public bool Draft { get; set; }
+    public string SubjectPrefix { get; set; } = "PerfLens";
+    /// <summary>Report files to attach: html, md, json, csv (each written format can be attached).</summary>
+    public List<string> Attach { get; set; } = new() { "html", "md" };
+    /// <summary>Also attach a zip of the output folder (screenshots included, traces excluded).</summary>
+    public bool AttachZip { get; set; }
+    /// <summary>Attachments that would push the message above this size are left out (and listed in the body).</summary>
+    public double MaxAttachmentMb { get; set; } = 15;
+    public SmtpConfig Smtp { get; set; } = new();
+}
+
+public sealed class SmtpConfig
+{
+    public string? Host { get; set; }
+    public int Port { get; set; } = 587;
+    public bool EnableSsl { get; set; } = true;
+    public string? Username { get; set; }
+    /// <summary>Use ${ENV:NAME}; never put the password in the file.</summary>
+    public string? Password { get; set; }
+    public int TimeoutMs { get; set; } = 60000;
 }
 
 public sealed class TargetConfig
@@ -26,6 +79,12 @@ public sealed class TargetConfig
     public List<CookieConfig> Cookies { get; set; } = new();
     public bool IgnoreHttpsErrors { get; set; }
     public string? UserAgent { get; set; }
+    /// <summary>
+    /// Extra hosts that belong to the application (not third-party): "api.example.com", "*.example.com"
+    /// or an origin like "https://login.example.com". Used for third-party tagging, endpoint discovery
+    /// and sharing session cookies with API load tests.
+    /// </summary>
+    public List<string> FirstPartyHosts { get; set; } = new();
 }
 
 public sealed class CookieConfig
@@ -50,6 +109,21 @@ public sealed class AuthConfig
     public string? StorageStatePath { get; set; }
     /// <summary>Reuse the authenticated browser cookies for API load tests.</summary>
     public bool ShareCookiesWithApi { get; set; } = true;
+    /// <summary>
+    /// Stop the run when authentication fails (every page and journey is reported unavailable) instead of
+    /// measuring the application signed out.
+    /// </summary>
+    public bool FailOnError { get; set; }
+    /// <summary>
+    /// Regexes for "signed out" URLs (e.g. the login page). A page or journey that ends up on a matching URL
+    /// fails instead of being measured as a success; login also fails when it finishes on one.
+    /// </summary>
+    public List<string> SignedOutUrlPatterns { get; set; } = new();
+    /// <summary>
+    /// Capture sessionStorage at the end of a scripted login and restore it in every measured context
+    /// (Playwright storage state only carries cookies and localStorage).
+    /// </summary>
+    public bool CaptureSessionStorage { get; set; }
 }
 
 public sealed class LoginConfig
@@ -64,14 +138,43 @@ public sealed class LoginConfig
     public int TimeoutMs { get; set; } = 30000;
 }
 
-public enum LoginAction { Fill, Click, Press, WaitForSelector, WaitForUrl, Wait }
+public enum LoginAction
+{
+    Fill, Click, Press, WaitForSelector, WaitForUrl, Wait,
+    /// <summary>Navigate to <c>value</c> (relative to BaseUrl or absolute).</summary>
+    Goto,
+    Hover,
+    /// <summary>Select an option of a &lt;select&gt; by label, falling back to value.</summary>
+    SelectOption,
+    /// <summary>Wait until <c>selector</c> is hidden or detached (e.g. a "Loading" indicator).</summary>
+    WaitForHidden,
+    /// <summary>Wait for the page's network to be idle.</summary>
+    WaitForNetworkIdle,
+    /// <summary>Type <c>value</c> key by key (<see cref="LoginStep.DelayMs"/> apart) for search-as-you-type inputs.</summary>
+    Type,
+}
 
-public sealed class LoginStep
+/// <summary>One scripted browser action, used by login steps and journey steps.</summary>
+public class LoginStep
 {
     public LoginAction Action { get; set; }
     public string? Selector { get; set; }
-    /// <summary>Value for Fill/Press, URL regex for WaitForUrl, milliseconds for Wait. Supports ${ENV:NAME}.</summary>
+    /// <summary>
+    /// Value for Fill/Press/SelectOption, URL for Goto, URL regex for WaitForUrl, milliseconds for Wait.
+    /// Supports ${ENV:NAME}.
+    /// </summary>
     public string? Value { get; set; }
+    /// <summary>Run the step only if this selector becomes visible within <see cref="WhenTimeoutMs"/>; otherwise skip it.</summary>
+    public string? When { get; set; }
+    public int WhenTimeoutMs { get; set; } = 5000;
+    /// <summary>A failing optional step is logged and skipped instead of failing the sequence.</summary>
+    public bool Optional { get; set; }
+    /// <summary>Click/Hover without actionability checks (for hover-only menus and overlays).</summary>
+    public bool Force { get; set; }
+    /// <summary>Per-step timeout; defaults to the sequence's remaining time.</summary>
+    public int? TimeoutMs { get; set; }
+    /// <summary>Delay between key presses for Type.</summary>
+    public int DelayMs { get; set; } = 50;
 }
 
 public enum WaitUntil { Load, DomContentLoaded, NetworkIdle, Commit }
@@ -86,8 +189,55 @@ public sealed class PageConfig
     public WaitUntil? WaitUntil { get; set; }
     /// <summary>Overrides Browser.Iterations for this page.</summary>
     public int? Iterations { get; set; }
+    /// <summary>Optional selector that must be hidden/detached before the page counts as ready (e.g. "text=Loading").</summary>
+    public string? WaitForHiddenSelector { get; set; }
+    /// <summary>URL regexes that make an iteration fail (added to auth.signedOutUrlPatterns).</summary>
+    public List<string> FailIfUrlMatches { get; set; } = new();
     /// <summary>Per-page thresholds; override the global page thresholds.</summary>
     public PageThresholds? Thresholds { get; set; }
+}
+
+/// <summary>
+/// A scripted user flow, e.g. open dashboard, create a quote, save it. Each iteration runs in a fresh
+/// authenticated context: it opens <see cref="StartPath"/>, waits for <see cref="WaitForSelector"/>, then
+/// runs the steps. Steps with <see cref="JourneyStep.Measure"/> are timed from the action until their
+/// ready condition. Journeys can change data in the application: they are never derived automatically.
+/// </summary>
+public sealed class JourneyConfig
+{
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public string StartPath { get; set; } = "/";
+    public string? WaitForSelector { get; set; }
+    public string? WaitForHiddenSelector { get; set; }
+    public List<JourneyStep> Steps { get; set; } = new();
+    /// <summary>Measured iterations. Defaults to 1 because journeys may create records.</summary>
+    public int Iterations { get; set; } = 1;
+    public int WarmupIterations { get; set; }
+    public List<string> FailIfUrlMatches { get; set; } = new();
+}
+
+public sealed class JourneyStep : LoginStep
+{
+    /// <summary>Name shown in the report; required for measured steps.</summary>
+    public string? Name { get; set; }
+    /// <summary>Time this step: from the action until the ready condition below holds.</summary>
+    public bool Measure { get; set; }
+    /// <summary>Ready condition: selector that must be visible after the action.</summary>
+    public string? WaitForSelector { get; set; }
+    /// <summary>Ready condition: selector that must be hidden after the action (e.g. a spinner).</summary>
+    public string? WaitForHiddenSelector { get; set; }
+    /// <summary>Ready condition: URL regex the page must reach after the action.</summary>
+    public string? WaitForUrl { get; set; }
+    /// <summary>Ready condition: wait for network idle after the action.</summary>
+    public bool WaitForNetworkIdle { get; set; }
+    /// <summary>
+    /// Ready condition: JavaScript expression that must become truthy, e.g.
+    /// <c>document.querySelector('#item-name-0')?.value</c> (for inputs filled asynchronously).
+    /// </summary>
+    public string? WaitForFunction { get; set; }
+    /// <summary>Threshold for the step's duration (thresholds.pageStatistic over iterations); a breach fails the run like other thresholds.</summary>
+    public double? MaxMs { get; set; }
 }
 
 public sealed class CrawlConfig
@@ -134,6 +284,13 @@ public sealed class BrowserConfig
     public WaitUntil WaitUntil { get; set; } = WaitUntil.Load;
     public bool CaptureScreenshots { get; set; } = true;
     public bool CaptureApiCalls { get; set; } = true;
+    /// <summary>
+    /// Save a Playwright trace (traces/*.zip: DOM snapshots, screenshots, network) for failed iterations and
+    /// failed logins. Open with "npx playwright show-trace". Traces can contain session data; keep them private.
+    /// </summary>
+    public bool TraceOnFailure { get; set; }
+    /// <summary>Re-run a failed measured iteration up to this many times before recording the failure.</summary>
+    public int RetryFailedIterations { get; set; }
     /// <summary>Number of largest/slowest resources kept per iteration.</summary>
     public int TopResources { get; set; } = 15;
 }
@@ -217,6 +374,8 @@ public sealed class PageThresholds
     public double? Cls { get; set; }
     public double? TbtMs { get; set; }
     public double? LoadMs { get; set; }
+    /// <summary>Navigation start until the page's ready condition (waitForSelector / waitForHiddenSelector) held.</summary>
+    public double? ReadyMs { get; set; }
     public double? PageWeightKb { get; set; }
     public double? RequestCount { get; set; }
     public int? MaxConsoleErrors { get; set; }

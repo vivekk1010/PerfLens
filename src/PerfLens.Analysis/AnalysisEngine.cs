@@ -34,6 +34,10 @@ public sealed class AnalysisEngine : IAnalysisEngine
             page.Summary!.Score = Scoring.PageScore(page.Summary, ctx.Statistic);
         }
 
+        // Journeys have no page-load score; they gate through availability and step thresholds instead.
+        foreach (var journey in ctx.Journeys)
+            journey.Summary = JourneySummarizer.Summarize(journey);
+
         var pageScores = ctx.Pages.Select(p => p.Summary!.Score).ToList();
         var apiScores = ctx.Endpoints.Select(e => Scoring.ApiScore(e, ctx.EffectiveApiThresholds(e))).ToList();
         result.Score = Scoring.Overall(pageScores, apiScores);

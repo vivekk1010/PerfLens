@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 using PerfLens.Core.Abstractions;
@@ -8,19 +8,25 @@ using PerfLens.Core.Utilities;
 
 namespace PerfLens.Browser.Internal;
 
-/// <summary>Performs a scripted UI login once and captures the resulting storage state.</summary>
+/// <summary>Outcome of a scripted login: storage state on success, otherwise the reason it failed.</summary>
+internal sealed record LoginOutcome(string? StorageState, Dictionary<string, Dictionary<string, string>> SessionStorage, string? Error)
+{
+    public bool Succeeded => StorageState is not null;
+}
+
+/// <summary>Performs a scripted UI login once and captures the resulting storage state (and optionally sessionStorage).</summary>
 internal static class LoginAuthenticator
 {
-    /// <returns>Storage state JSON on success; null when login failed (a warning was recorded).</returns>
-    public static async Task<string?> LoginAsync(
-        BrowserSession session, PerfLensConfig config, IProgressReporter progress, ICollection<string> warnings, CancellationToken ct)
+    private const string ReadSessionStorage =
+        "() => { try { return JSON.stringify({ origin: location.origin, items: Object.fromEntries(Object.entries(sessionStorage)) }); } catch (e) { return null; } }";
+
+    public static async Task<LoginOutcome> LoginAsync(
+        BrowserSession session, PerfLensConfig config, string outputDirectory, IProgressReporter progress, ICollection<string> warnings, CancellationToken ct)
     {
         var login = config.Auth.Login;
+        var sessionStorage = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         if (login is null || login.Steps.Count == 0)
-        {
-            Warn("Login auth configured without steps; continuing unauthenticated.", progress, warnings);
-            return null;
-        }
+            return Fail("Login auth configured without steps.", null, progress, warnings, sessionStorage);
 
         var secrets = login.Steps
             .Where(s => s.Action is LoginAction.Fill or LoginAction.Press && !string.IsNullOrEmpty(s.Value))
@@ -29,26 +35,33 @@ internal static class LoginAuthenticator
         var timeoutMs = Math.Max(1000, login.TimeoutMs);
         var clock = Stopwatch.StartNew();
         float Remaining() => (float)Math.Max(1, timeoutMs - clock.Elapsed.TotalMilliseconds);
+        var signedOut = SignedOutDetector.Compile(config.Auth.SignedOutUrlPatterns, null);
 
         var url = UrlUtils.Resolve(config.Target.BaseUrl, login.Url);
         progress.Info($"Logging in at {UrlUtils.RedactSecrets(url)}");
         string stage = "open login page";
         IBrowserContext? context = null;
+        IPage? page = null;
         try
         {
             context = await session.NewContextAsync(authenticated: false);
             context.SetDefaultTimeout(timeoutMs);
             context.SetDefaultNavigationTimeout(timeoutMs);
-            var page = await context.NewPageAsync();
+            page = await context.NewPageAsync();
             await page.GotoAsync(url, new PageGotoOptions { Timeout = Remaining() });
 
             for (var i = 0; i < login.Steps.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 var step = login.Steps[i];
-                stage = $"step {i + 1} ({step.Action}{(step.Selector is null ? "" : " " + step.Selector)})";
+                stage = "step " + StepRunner.Describe(step, i);
                 progress.Debug($"Login {stage}");
-                await RunStepAsync(page, step, Remaining, ct);
+                // sessionStorage is per origin: capture it before a step that may leave the current origin.
+                if (config.Auth.CaptureSessionStorage && step.Action == LoginAction.Goto)
+                    await CaptureSessionStorageAsync(page, sessionStorage);
+                var describedStage = stage;
+                await StepRunner.RunAsync(page, step, config.Target.BaseUrl, Remaining,
+                    reason => progress.Debug($"Login {describedStage} skipped: {reason}"), ct);
             }
 
             stage = "verify success";
@@ -67,16 +80,26 @@ internal static class LoginAuthenticator
                 progress.Debug("No login success condition configured; assuming success after steps.");
                 await page.WaitForLoadStateAsync(LoadState.Load, new PageWaitForLoadStateOptions { Timeout = Remaining() });
             }
+            if (SignedOutDetector.Check(page.Url, signedOut) is { } signedOutError)
+                throw new InvalidOperationException(signedOutError);
+
+            if (config.Auth.CaptureSessionStorage)
+            {
+                await CaptureSessionStorageAsync(page, sessionStorage);
+                progress.Debug($"Captured sessionStorage for {string.Join(", ", sessionStorage.Keys)}");
+            }
 
             var state = await context.StorageStateAsync();
             progress.Info($"Login succeeded ({clock.ElapsedMilliseconds} ms).");
-            return state;
+            return new LoginOutcome(state, sessionStorage, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             ct.ThrowIfCancellationRequested();
-            Warn($"Login failed at {stage}: {ErrorText.Short(ex, secrets)}. Continuing unauthenticated.", progress, warnings);
-            return null;
+            var screenshot = await SaveFailureScreenshotAsync(page, config, outputDirectory);
+            var where = page is null ? "" : $" (page: {SafeUrl(page)})";
+            var shot = screenshot is null ? "" : $" Screenshot: {screenshot}.";
+            return Fail($"Login failed at {stage}: {ErrorText.Short(ex, secrets)}{where}.{shot}", null, progress, warnings, sessionStorage);
         }
         finally
         {
@@ -84,47 +107,53 @@ internal static class LoginAuthenticator
         }
     }
 
-    private static async Task RunStepAsync(IPage page, LoginStep step, Func<float> remaining, CancellationToken ct)
+    private static async Task CaptureSessionStorageAsync(IPage page, Dictionary<string, Dictionary<string, string>> into)
     {
-        switch (step.Action)
+        try
         {
-            case LoginAction.Fill:
-                await Locate(page, step).FillAsync(step.Value ?? "", new LocatorFillOptions { Timeout = remaining() });
-                break;
-            case LoginAction.Click:
-                await Locate(page, step).ClickAsync(new LocatorClickOptions { Timeout = remaining() });
-                break;
-            case LoginAction.Press:
-                if (string.IsNullOrWhiteSpace(step.Value)) throw new ArgumentException("Press step requires a key in 'value'.");
-                if (string.IsNullOrWhiteSpace(step.Selector)) await page.Keyboard.PressAsync(step.Value);
-                else await Locate(page, step).PressAsync(step.Value, new LocatorPressOptions { Timeout = remaining() });
-                break;
-            case LoginAction.WaitForSelector:
-                await Locate(page, step).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible, Timeout = remaining() });
-                break;
-            case LoginAction.WaitForUrl:
-                if (string.IsNullOrWhiteSpace(step.Value)) throw new ArgumentException("WaitForUrl step requires a URL regex in 'value'.");
-                await page.WaitForURLAsync(new Regex(step.Value), new PageWaitForURLOptions { Timeout = remaining(), WaitUntil = WaitUntilState.Commit });
-                break;
-            case LoginAction.Wait:
-                var ms = int.TryParse(step.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : 1000;
-                await Task.Delay(Math.Clamp(ms, 0, (int)remaining()), ct);
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(step), step.Action, "Unknown login action.");
+            var json = await page.EvaluateAsync<string?>(ReadSessionStorage);
+            if (string.IsNullOrEmpty(json)) return;
+            using var doc = JsonDocument.Parse(json);
+            var origin = doc.RootElement.GetProperty("origin").GetString();
+            if (string.IsNullOrEmpty(origin) || origin == "null") return;
+            var items = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var p in doc.RootElement.GetProperty("items").EnumerateObject())
+                items[p.Name] = p.Value.GetString() ?? "";
+            if (items.Count > 0) into[origin] = items;
+        }
+        catch (Exception ex) when (ex is PlaywrightException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
         }
     }
 
-    private static ILocator Locate(IPage page, LoginStep step)
+    /// <summary>A screenshot of where login stopped (password fields render masked) - the quickest way to see why.</summary>
+    private static async Task<string?> SaveFailureScreenshotAsync(IPage? page, PerfLensConfig config, string outputDirectory)
     {
-        if (string.IsNullOrWhiteSpace(step.Selector))
-            throw new ArgumentException($"{step.Action} step requires a selector.");
-        return page.Locator(step.Selector).First;
+        if (page is null || string.IsNullOrEmpty(outputDirectory) || !(config.Browser.CaptureScreenshots || config.Browser.TraceOnFailure)) return null;
+        try
+        {
+            var directory = Path.Combine(outputDirectory, "screenshots");
+            Directory.CreateDirectory(directory);
+            await page.ScreenshotAsync(new PageScreenshotOptions { Path = Path.Combine(directory, "login-failed.png"), Type = ScreenshotType.Png });
+            return "screenshots/login-failed.png";
+        }
+        catch (Exception ex) when (ex is PlaywrightException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
-    private static void Warn(string message, IProgressReporter progress, ICollection<string> warnings)
+    private static string SafeUrl(IPage page)
+    {
+        try { return UrlUtils.RedactSecrets(page.Url); }
+        catch (PlaywrightException) { return "?"; }
+    }
+
+    private static LoginOutcome Fail(string message, string? state, IProgressReporter progress, ICollection<string> warnings,
+        Dictionary<string, Dictionary<string, string>> sessionStorage)
     {
         warnings.Add(message);
         progress.Warn(message);
+        return new LoginOutcome(state, sessionStorage, message);
     }
 }

@@ -37,7 +37,8 @@ PerfLens opens every page of your app (the ones you list plus the ones it finds 
 - **API load testing:** closed model (N virtual users) or open model (fixed rate, free of coordinated omission); can auto-select the GET APIs your pages call.
 - **Analysis:** Core Web Vitals ratings, Lighthouse-style page scores, API scores, overall grade A–F, and a catalog of rule-based findings (slow server, heavy pages, uncompressed assets, N+1 API calls, tail latency, regressions, …) with recommendations.
 - **CI gating:** thresholds (global and per page/endpoint), minimum score, exit codes, baseline regression detection, `summary.md` for PRs.
-- **Shareable report:** one offline HTML file with Chart.js charts, built in; no CDN.
+- **Shareable report:** one offline HTML file with Chart.js charts, built in; no CDN. Optional run-summary email (Outlook desktop or SMTP) with the report attached.
+- **Enterprise apps:** portal/SSO logins with conditional steps, multi-host apps, sessionStorage-based SPAs, signed-out detection, timed user journeys (click → ready), Playwright traces and retries for failures. See [DETAILS.md §21](docs/DETAILS.md#21-enterprise-apps-sso-spas-journeys-and-email).
 - **Easy install:** one script on Linux/WSL/macOS; .NET 10.
 
 ## Install
@@ -121,6 +122,7 @@ Secrets come only from environment variables (`${ENV:NAME}`, `${NAME}`, `${NAME:
 | `perflens init [path] [--force]` | Write a commented starter config (default `perflens.yaml`) |
 | `perflens validate -c <file>` | Validate config and print a resolved summary |
 | `perflens report <results.json> [-o] [--formats] [--open]` | Re-render reports from saved results |
+| `perflens email <run dir\|results.json> [-c] [--to] [--draft]` | Email the report of a finished run |
 | `perflens install-browsers [chromium\|firefox\|webkit\|all] [--with-deps]` | Install Playwright browsers |
 | `perflens doctor` | Check .NET, browser install and a headless launch |
 | `perflens --version`, `--help` | Version and help |

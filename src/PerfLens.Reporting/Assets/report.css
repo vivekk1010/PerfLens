@@ -48,6 +48,7 @@ h4 { font-size: 14px; margin-top: 1.4em; }
 .section { padding: 28px 0 8px; }
 .section-sub { color: var(--muted); margin: -4px 0 16px; }
 .card, .chart-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; margin-bottom: 16px; }
+.card p.error { color: var(--poor); background: var(--poor-bg); border-radius: 8px; padding: 8px 12px; }
 .empty { background: var(--surface); border: 1px dashed var(--border); border-radius: var(--radius); padding: 18px; color: var(--muted); text-align: center; margin-bottom: 16px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
 .alert { border-radius: 8px; padding: 10px 14px; margin: 10px 0; }

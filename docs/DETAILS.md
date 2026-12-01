@@ -24,6 +24,7 @@ This is the complete reference for installing, configuring and running PerfLens,
 18. [Accuracy tips](#18-accuracy-tips)
 19. [Security considerations](#19-security-considerations)
 20. [FAQ](#20-faq)
+21. [Enterprise apps: SSO, SPAs, journeys and email](#21-enterprise-apps-sso-spas-journeys-and-email)
 
 ---
 
@@ -542,6 +543,8 @@ target:
 ### 5.6 Verifying login
 
 Run with `--headed -v` to watch the login. If login fails (a step times out or the success check does not pass), PerfLens logs `Login failed at <step>: … Continuing unauthenticated.`, records it as a run warning, and measures the pages without a session — protected pages then usually show a `finalUrl` of the login page. A missing `storageStatePath` file behaves the same way. Always set `successUrlPattern` or `successSelector` so a failed login is detected rather than silently measuring the login page. Secret values are masked in login error messages.
+
+Stricter options (see [§21](#21-enterprise-apps-sso-spas-journeys-and-email)): `auth.failOnError: true` stops the run instead of continuing signed out, and `auth.signedOutUrlPatterns` fails any page or journey that lands on the login page. A failed login also saves `screenshots/login-failed.png`.
 
 ## 6. Crawl tuning
 
@@ -1096,3 +1099,93 @@ Yes, e.g. `perflens quick http://localhost:5000`. Remember that local numbers ig
 
 **Can I add my own rules or report formats?**
 Yes — see [ARCHITECTURE.md § Extensibility points](ARCHITECTURE.md#11-extensibility-points).
+
+## 21. Enterprise apps: SSO, SPAs, journeys and email
+
+These options exist for line-of-business apps that sign in through a portal, switch hosts, keep state in the tab and are slow in their interactions rather than their page loads. A full example: [`configs/sso-spa-template.yaml`](../configs/sso-spa-template.yaml).
+
+### 21.1 Login steps
+
+| Action | Needs | Does |
+|---|---|---|
+| `Fill` / `Type` | `selector`, `value` | `Fill` sets the value at once; `Type` presses keys `delayMs` apart (search-as-you-type fields) |
+| `Click` / `Hover` | `selector` | `force: true` skips actionability checks (hover-only menus, overlays) |
+| `Press` | `value` (key), optional `selector` | e.g. `Enter`, `Tab` |
+| `SelectOption` | `selector`, `value` | exact label, then value, then case-insensitive "contains" on the option text |
+| `Goto` | `value` (URL) | open another URL, e.g. the app host after the portal sign-in |
+| `WaitForSelector` / `WaitForHidden` | `selector` | visible / hidden or detached |
+| `WaitForUrl` | `value` (regex) | e.g. `^(?!.*select-tenant)` to wait until a page is left |
+| `WaitForNetworkIdle`, `Wait` | – / `value` ms | |
+
+Every step also takes `when` (run only if that selector becomes visible within `whenTimeoutMs`, default 5000; otherwise skip, e.g. a second sign-in that only some sessions show), `optional: true` (failure is logged and skipped) and `timeoutMs`.
+
+`auth` options:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `failOnError` | `false` | Login (or storage-state) failure stops the run; every page and journey is reported unavailable with the reason, exit code 1 |
+| `signedOutUrlPatterns` | `[]` | Regexes of "signed out" URLs. Login fails when it ends on one; a page or journey iteration that ends on one fails with "Ended on a signed-out URL" instead of being measured as HTTP 200 |
+| `captureSessionStorage` | `false` | Captures `sessionStorage` at the end of login (and before each `Goto`) and restores it in every measured context. Playwright storage state carries only cookies and localStorage, so SPAs that keep their token per tab otherwise bounce back to sign-in |
+
+### 21.2 Multi-host applications
+
+`target.firstPartyHosts` lists hosts that belong to the app (`api.example.com`, `*.example.com`, or an origin `https://login.example.com:8443`). They are not counted as third-party, discovered API endpoints may use them, and API load tests get the session cookies the browser would send to that host and path. Page `path`s may be absolute URLs on any of these hosts.
+
+### 21.3 Ready conditions for SPAs
+
+Per page: `waitForSelector` (visible) and `waitForHiddenSelector` (e.g. `text="Loading"`), plus `failIfUrlMatches`. The time from navigation start until both held is the **ready** metric (`wall_clock_ms`), which has a threshold: `thresholds.page.readyMs` (global or per page). It is also compared against the baseline. A page that answers HTTP 4xx/5xx fails immediately rather than waiting for its ready selector.
+
+### 21.4 Journeys
+
+```yaml
+journeys:
+  - name: New order - item lookup
+    startPath: /app/
+    waitForSelector: 'role=button[name="Create New"]'
+    iterations: 3                 # default 1: journeys can change data
+    steps:
+      - { action: Click, selector: 'role=button[name="Create New"]', name: Open form, measure: true, waitForSelector: "#item-0", maxMs: 5000 }
+      - { action: Type, selector: "#item-0", value: SKU-1001, name: Item lookup, measure: true,
+          waitForFunction: "document.querySelector('#item-name-0')?.value", maxMs: 8000 }
+```
+
+Each iteration uses a fresh authenticated context: it opens `startPath`, waits for its ready condition, then runs the steps (the same actions as login steps). A step with `measure: true` is timed from the action until **all** its ready conditions hold: `waitForSelector`, `waitForHiddenSelector`, `waitForUrl` (regex), `waitForNetworkIdle`, `waitForFunction` (JavaScript expression that must become truthy). The requests and XHR/fetch calls made during the step are attributed to it, so the report shows the slowest back-end call behind a slow click.
+
+Analysis: per-step statistics, an availability threshold per journey (every measured iteration must complete), `maxMs` thresholds per step, findings `JOURNEY_UNAVAILABLE`, `JOURNEY_ITERATION_FAILURES` and `JOURNEY_SLOW_STEP` (over 1 s, High over 3 s, when the step has no `maxMs`), and baseline regressions for total and step times. Journeys do not change the page score. Output: a *Journeys* section in the HTML and Markdown reports, `journeys.csv`, and `journeys` in `results.json`.
+
+Journeys never run automatically from crawl or discovery. If a flow saves data, keep `iterations` low and run it against test data only.
+
+### 21.5 Robustness
+
+| `browser` key | Default | Meaning |
+|---|---|---|
+| `traceOnFailure` | `false` | Saves a Playwright trace (`traces/<page>-<n>.zip`, `traces/journey-<name>-<n>.zip`) for each failed iteration: DOM snapshots, screenshots, network and console. Open it with `npx playwright show-trace <zip>`. Traces contain cookies and page data, so keep them private (they are excluded from the email zip and gitignored) |
+| `retryFailedIterations` | `0` | Re-runs a failed measured iteration up to N times; `retries` is recorded per iteration so flakiness stays visible |
+
+### 21.6 Env files
+
+`perflens.env` next to the config is loaded automatically, and `--env-file <path>` (repeatable) loads more files (`KEY=VALUE`, `#` comments, optional quotes and `export`). Variables already set in the environment win, so CI secrets override local files. Env files are gitignored.
+
+### 21.7 Emailing the run report
+
+```yaml
+notify:
+  email:
+    enabled: true
+    to: ["${PERFLENS_EMAIL_TO:-}"]     # keep addresses in perflens.env, not in the config
+    cc: []
+    transport: Auto                    # Auto | Outlook | Smtp
+    when: Always                       # Always | OnFailure | OnSuccess
+    draft: false                       # Outlook: open for review instead of sending
+    subjectPrefix: PerfLens
+    attach: [html, md]                 # any of html, md, json, csv
+    attachZip: false                   # output folder zip (screenshots, no traces)
+    maxAttachmentMb: 15
+    smtp: { host: smtp.example.com, port: 587, enableSsl: true, username: "${ENV:SMTP_USER}", password: "${ENV:SMTP_PASSWORD}" }
+    from: perf-bot@example.com         # SMTP only
+```
+
+The message has a PASS/FAIL subject with score and label, and an HTML body with inline styles: summary, highlights, page, journey and API tables, failed thresholds, top findings and warnings. The full report is attached. **Outlook** sends through the signed-in Outlook desktop app via COM (no password), natively on Windows and from WSL through `powershell.exe`. **Auto** uses Outlook when Windows PowerShell is reachable, otherwise SMTP when `smtp.host` is set. A failure to send is logged as a warning and never changes the exit code.
+
+CLI: `--email-to "a@x;b@y"` (enables email for the run), `--email-draft`, `--no-email`. To email an earlier run: `perflens email <run folder | results.json> [-c config] [--to ...] [--draft]`; `--preview email.html` writes the message to a file and sends nothing. Without `--to` or a config it uses `PERFLENS_EMAIL_TO`.
+

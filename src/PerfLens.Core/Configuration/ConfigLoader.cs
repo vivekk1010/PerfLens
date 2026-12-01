@@ -136,9 +136,9 @@ public static partial class ConfigLoader
         else if (!Uri.TryCreate(c.Target.BaseUrl, UriKind.Absolute, out var u) || (u.Scheme != "http" && u.Scheme != "https"))
             errors.Add($"target.baseUrl must be an absolute http(s) URL (got '{c.Target.BaseUrl}').");
 
-        bool apiOnly = c.Api.Enabled && c.Pages.Count == 0 && !c.Crawl.Enabled;
-        if (c.Pages.Count == 0 && !c.Crawl.Enabled && !c.Api.Enabled)
-            errors.Add("Nothing to measure: add pages, enable crawl, or enable api.");
+        bool apiOnly = c.Api.Enabled && c.Pages.Count == 0 && c.Journeys.Count == 0 && !c.Crawl.Enabled;
+        if (c.Pages.Count == 0 && c.Journeys.Count == 0 && !c.Crawl.Enabled && !c.Api.Enabled)
+            errors.Add("Nothing to measure: add pages or journeys, enable crawl, or enable api.");
 
         for (int i = 0; i < c.Pages.Count; i++)
         {
@@ -146,15 +146,44 @@ public static partial class ConfigLoader
             if (string.IsNullOrWhiteSpace(p.Path)) errors.Add($"pages[{i}].path is required.");
             if (string.IsNullOrWhiteSpace(p.Name)) p.Name = p.Path;
             if (p.Iterations is < 1) errors.Add($"pages[{i}].iterations must be >= 1.");
+            ValidateRegexes(p.FailIfUrlMatches, $"pages[{i}].failIfUrlMatches", errors);
         }
         var dupes = c.Pages.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
         if (dupes.Count > 0) errors.Add($"Duplicate page names: {string.Join(", ", dupes)}.");
+
+        for (int i = 0; i < c.Journeys.Count; i++)
+        {
+            var j = c.Journeys[i];
+            var path = $"journeys[{i}]";
+            if (string.IsNullOrWhiteSpace(j.Name)) errors.Add($"{path}.name is required.");
+            if (string.IsNullOrWhiteSpace(j.StartPath)) errors.Add($"{path}.startPath is required.");
+            if (j.Steps.Count == 0) errors.Add($"{path}.steps must not be empty.");
+            if (j.Iterations < 1) errors.Add($"{path}.iterations must be >= 1.");
+            if (j.WarmupIterations < 0) errors.Add($"{path}.warmupIterations must be >= 0.");
+            ValidateRegexes(j.FailIfUrlMatches, $"{path}.failIfUrlMatches", errors);
+            for (int s = 0; s < j.Steps.Count; s++)
+            {
+                var step = j.Steps[s];
+                var stepPath = $"{path}.steps[{s}]";
+                ValidateStep(step, stepPath, errors);
+                if (step.Measure && string.IsNullOrWhiteSpace(step.Name)) errors.Add($"{stepPath}.name is required for measured steps.");
+                if (step.WaitForUrl is { } rx) ValidateRegexes([rx], $"{stepPath}.waitForUrl", errors);
+                if (step.MaxMs is <= 0) errors.Add($"{stepPath}.maxMs must be > 0.");
+            }
+            var stepDupes = j.Steps.Where(st => st.Measure && !string.IsNullOrWhiteSpace(st.Name))
+                .GroupBy(st => st.Name!, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+            if (stepDupes.Count > 0) errors.Add($"{path}: duplicate measured step names: {string.Join(", ", stepDupes)}.");
+        }
+        var journeyDupes = c.Journeys.Where(j => !string.IsNullOrWhiteSpace(j.Name))
+            .GroupBy(j => j.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+        if (journeyDupes.Count > 0) errors.Add($"Duplicate journey names: {string.Join(", ", journeyDupes)}.");
 
         if (!apiOnly)
         {
             if (c.Browser.Iterations < 1) errors.Add("browser.iterations must be >= 1.");
             if (c.Browser.WarmupIterations < 0) errors.Add("browser.warmupIterations must be >= 0.");
             if (c.Browser.CpuThrottlingRate < 1) errors.Add("browser.cpuThrottlingRate must be >= 1.");
+            if (c.Browser.RetryFailedIterations < 0) errors.Add("browser.retryFailedIterations must be >= 0.");
             if (c.Browser.NetworkProfile == NetworkProfile.Custom && c.Browser.CustomNetwork is null)
                 errors.Add("browser.customNetwork is required when networkProfile is Custom.");
         }
@@ -168,6 +197,13 @@ public static partial class ConfigLoader
                 try { _ = new Regex(rx); }
                 catch (ArgumentException) { errors.Add($"Invalid crawl regex: {rx}"); }
             }
+        }
+
+        ValidateRegexes(c.Auth.SignedOutUrlPatterns, "auth.signedOutUrlPatterns", errors);
+        if (c.Auth.Type == AuthType.Login && c.Auth.Login is { } login)
+        {
+            for (int i = 0; i < login.Steps.Count; i++) ValidateStep(login.Steps[i], $"auth.login.steps[{i}]", errors);
+            if (login.SuccessUrlPattern is { } successRx) ValidateRegexes([successRx], "auth.login.successUrlPattern", errors);
         }
 
         switch (c.Auth.Type)
@@ -202,12 +238,48 @@ public static partial class ConfigLoader
         try { _ = Statistics.Stats.Get(new Results.MetricStats(), c.Thresholds.PageStatistic); }
         catch (ArgumentException ex) { errors.Add($"thresholds.pageStatistic: {ex.Message}"); }
 
+        var email = c.Notify?.Email;
+        if (email is { Enabled: true })
+        {
+            if (email.Transport == EmailTransport.Smtp && string.IsNullOrWhiteSpace(email.Smtp?.Host))
+                errors.Add("notify.email.smtp.host is required when transport is Smtp.");
+            if (email.Transport == EmailTransport.Smtp && string.IsNullOrWhiteSpace(email.From))
+                errors.Add("notify.email.from is required when transport is Smtp.");
+            foreach (var f in email.Attach.Where(f => !new[] { "html", "json", "md", "csv" }.Contains(f.ToLowerInvariant())))
+                errors.Add($"notify.email.attach: unknown format '{f}'. Use html, json, md or csv.");
+            if (email.MaxAttachmentMb <= 0) errors.Add("notify.email.maxAttachmentMb must be > 0.");
+        }
+
         var formats = new[] { "html", "json", "md", "csv" };
         foreach (var f in c.Output.Formats.Where(f => !formats.Contains(f.ToLowerInvariant())))
             errors.Add($"Unknown output format '{f}'. Use html, json, md or csv.");
 
         if (errors.Count > 0)
             throw new ConfigException("Invalid configuration:\n  - " + string.Join("\n  - ", errors));
+    }
+
+    private static void ValidateRegexes(IEnumerable<string>? patterns, string path, List<string> errors)
+    {
+        foreach (var rx in patterns ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(rx)) { errors.Add($"{path}: empty regex."); continue; }
+            try { _ = new Regex(rx); }
+            catch (ArgumentException) { errors.Add($"{path}: invalid regex '{rx}'."); }
+        }
+    }
+
+    /// <summary>Checks the selector/value each action needs, so a typo fails at validate time, not mid-run.</summary>
+    private static void ValidateStep(LoginStep step, string path, List<string> errors)
+    {
+        bool needsSelector = step.Action is LoginAction.Fill or LoginAction.Type or LoginAction.Click or LoginAction.Hover
+            or LoginAction.SelectOption or LoginAction.WaitForSelector or LoginAction.WaitForHidden;
+        bool needsValue = step.Action is LoginAction.Goto or LoginAction.WaitForUrl or LoginAction.SelectOption or LoginAction.Press or LoginAction.Type;
+        if (step.DelayMs < 0) errors.Add($"{path}.delayMs must be >= 0.");
+        if (needsSelector && string.IsNullOrWhiteSpace(step.Selector)) errors.Add($"{path}: {step.Action} requires 'selector'.");
+        if (needsValue && string.IsNullOrWhiteSpace(step.Value)) errors.Add($"{path}: {step.Action} requires 'value'.");
+        if (step.Action == LoginAction.WaitForUrl && !string.IsNullOrWhiteSpace(step.Value)) ValidateRegexes([step.Value], path + ".value", errors);
+        if (step.WhenTimeoutMs < 0) errors.Add($"{path}.whenTimeoutMs must be >= 0.");
+        if (step.TimeoutMs is < 1) errors.Add($"{path}.timeoutMs must be >= 1.");
     }
 
     private static void ValidateProfile(LoadProfile? p, string path, List<string> errors)

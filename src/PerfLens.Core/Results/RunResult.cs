@@ -16,6 +16,8 @@ public sealed class RunResult
     /// <summary>Human-readable key settings (iterations, cache mode, throttling, load profile).</summary>
     public Dictionary<string, string> Settings { get; set; } = new();
     public List<PageResult> Pages { get; set; } = new();
+    /// <summary>Scripted user flows with per-step timings.</summary>
+    public List<JourneyResult> Journeys { get; set; } = new();
     public CrawlResult? Crawl { get; set; }
     public ApiLoadResult? Api { get; set; }
     public AnalysisResult? Analysis { get; set; }
@@ -61,6 +63,8 @@ public sealed class PageIteration
     public bool ColdCache { get; set; }
     public bool Success { get; set; }
     public string? Error { get; set; }
+    /// <summary>Failed attempts re-run before this result (browser.retryFailedIterations).</summary>
+    public int Retries { get; set; }
     public int? HttpStatus { get; set; }
     public string? FinalUrl { get; set; }
     /// <summary>Wall-clock time of the navigation call until the ready condition was met.</summary>
@@ -72,6 +76,8 @@ public sealed class PageIteration
     public List<ApiCall> ApiCalls { get; set; } = new();
     public List<string> ConsoleErrors { get; set; } = new();
     public List<string> PageErrors { get; set; } = new();
+    /// <summary>Relative path of the Playwright trace saved for a failed iteration.</summary>
+    public string? TracePath { get; set; }
     public int? DomNodes { get; set; }
     public long? JsHeapUsedBytes { get; set; }
 }
@@ -256,4 +262,75 @@ public sealed class MetricStats
     public double StdDev { get; set; }
     /// <summary>Coefficient of variation (StdDev / Mean), 0 when Mean is 0.</summary>
     public double CoV { get; set; }
+}
+
+/// <summary>A scripted user flow measured over several iterations.</summary>
+public sealed class JourneyResult
+{
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public string StartUrl { get; set; } = "";
+    public List<JourneyIteration> Iterations { get; set; } = new();
+    /// <summary>Filled by the analysis engine.</summary>
+    public JourneySummary? Summary { get; set; }
+    /// <summary>Set when the journey could not run at all (e.g. login failed).</summary>
+    public string? Error { get; set; }
+    /// <summary>Screenshot of the end state of the last successful iteration, relative to the output directory.</summary>
+    public string? ScreenshotPath { get; set; }
+
+    [JsonIgnore]
+    public IEnumerable<JourneyIteration> MeasuredIterations => Iterations.Where(i => !i.IsWarmup && i.Success);
+}
+
+public sealed class JourneyIteration
+{
+    public int Index { get; set; }
+    public bool IsWarmup { get; set; }
+    public bool Success { get; set; }
+    public string? Error { get; set; }
+    /// <summary>Name or "#n Action" of the step that failed.</summary>
+    public string? FailedStep { get; set; }
+    public string? FinalUrl { get; set; }
+    /// <summary>Opening the start page until its ready condition held.</summary>
+    public double StartMs { get; set; }
+    /// <summary>Whole iteration including unmeasured steps.</summary>
+    public double TotalMs { get; set; }
+    public List<JourneyStepTiming> Steps { get; set; } = new();
+    public List<string> ConsoleErrors { get; set; } = new();
+    public List<string> PageErrors { get; set; } = new();
+    /// <summary>Relative path of the Playwright trace saved for a failed iteration.</summary>
+    public string? TracePath { get; set; }
+}
+
+/// <summary>One measured step: action until ready condition, plus the network activity it caused.</summary>
+public sealed class JourneyStepTiming
+{
+    public string Name { get; set; } = "";
+    public double DurationMs { get; set; }
+    public bool Success { get; set; }
+    public string? Error { get; set; }
+    public int Requests { get; set; }
+    public int FailedRequests { get; set; }
+    public long TransferBytes { get; set; }
+    public List<ApiCall> ApiCalls { get; set; } = new();
+}
+
+public sealed class JourneySummary
+{
+    public int MeasuredIterations { get; set; }
+    public int FailedIterations { get; set; }
+    /// <summary>Success rate of measured iterations, 0-100.</summary>
+    public double SuccessRatePct { get; set; }
+    public MetricStats Total { get; set; } = new();
+    public MetricStats Start { get; set; } = new();
+    public List<JourneyStepSummary> Steps { get; set; } = new();
+}
+
+public sealed class JourneyStepSummary
+{
+    public string Name { get; set; } = "";
+    public MetricStats Duration { get; set; } = new();
+    public double AvgRequests { get; set; }
+    public double AvgTransferKb { get; set; }
+    public List<ApiCallSummary> ApiCalls { get; set; } = new();
 }

@@ -16,7 +16,7 @@ public sealed class CsvReportWriter : IReportWriter
     {
         ArgumentNullException.ThrowIfNull(run);
         Directory.CreateDirectory(outputDirectory);
-        var files = new (string Name, string Content)[]
+        var files = new List<(string Name, string Content)>
         {
             ("pages.csv", Pages(run)),
             ("iterations.csv", Iterations(run)),
@@ -24,6 +24,7 @@ public sealed class CsvReportWriter : IReportWriter
             ("findings.csv", Findings(run)),
             ("thresholds.csv", Thresholds(run)),
         };
+        if (run.Journeys?.Count > 0) files.Add(("journeys.csv", Journeys(run)));
         var written = new List<string>();
         foreach (var (name, content) in files)
         {
@@ -115,6 +116,27 @@ public sealed class CsvReportWriter : IReportWriter
         csv.Row("scope", "target", "metric", "statistic", "actual", "limit", "passed");
         foreach (var t in (run.Analysis?.Thresholds ?? []).OrderBy(t => t.Passed))
             csv.Row(t.Scope, t.Target, t.Metric, t.Statistic, t.Actual, t.Limit, t.Passed);
+        return csv.ToString();
+    }
+
+    /// <summary>One row per measured step and iteration (plus one row per failed iteration).</summary>
+    internal static string Journeys(RunResult run)
+    {
+        var csv = new Csv();
+        csv.Row("journey", "iteration", "warmup", "success", "failed_step", "error", "start_ms", "total_ms", "step", "step_ms",
+            "requests", "failed_requests", "transfer_bytes", "api_calls", "trace");
+        foreach (var j in run.Journeys)
+        {
+            if (j.Iterations.Count == 0) csv.Row(j.Name, null, null, false, null, j.Error, null, null, null, null, null, null, null, null, null);
+            foreach (var i in j.Iterations)
+            {
+                if (i.Steps.Count == 0)
+                    csv.Row(j.Name, i.Index, i.IsWarmup, i.Success, i.FailedStep, i.Error, i.StartMs, i.TotalMs, null, null, null, null, null, null, i.TracePath);
+                foreach (var s in i.Steps)
+                    csv.Row(j.Name, i.Index, i.IsWarmup, i.Success, i.FailedStep, i.Error, i.StartMs, i.TotalMs, s.Name, s.DurationMs,
+                        s.Requests, s.FailedRequests, s.TransferBytes, s.ApiCalls.Count, i.TracePath);
+            }
+        }
         return csv.ToString();
     }
 

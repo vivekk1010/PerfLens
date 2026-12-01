@@ -18,7 +18,8 @@ internal static class ResourceAggregator
         IReadOnlyList<ObservedRequest> requests,
         string baseUrl,
         int topResources,
-        bool captureApiCalls)
+        bool captureApiCalls,
+        IReadOnlyList<string>? firstPartyHosts = null)
     {
         var timings = snapshot.Resources
             .Where(t => IsHttp(t.Name))
@@ -40,7 +41,7 @@ internal static class ResourceAggregator
             else
                 timing = Dequeue(timings, request.OriginalUrl) ?? Dequeue(timings, request.Url);
 
-            var item = FromRequest(request, timing, baseUrl, documentStart);
+            var item = FromRequest(request, timing, baseUrl, documentStart, firstPartyHosts);
             items.Add(item);
 
             if (captureApiCalls && ResourceClassifier.IsApi(request.ResourceType))
@@ -48,7 +49,7 @@ internal static class ResourceAggregator
         }
 
         foreach (var timing in timings.Values.SelectMany(q => q))
-            items.Add(FromTimingOnly(timing, baseUrl));
+            items.Add(FromTimingOnly(timing, baseUrl, firstPartyHosts));
 
         var stats = new ResourceStats
         {
@@ -74,7 +75,7 @@ internal static class ResourceAggregator
         return new ResourceAggregation(stats, top, apiCalls);
     }
 
-    private static Item FromRequest(ObservedRequest r, ResourceTiming? t, string baseUrl, double? documentStart)
+    private static Item FromRequest(ObservedRequest r, ResourceTiming? t, string baseUrl, double? documentStart, IReadOnlyList<string>? firstPartyHosts)
     {
         var status = r.Status ?? (t?.ResponseStatus is > 0 ? t.ResponseStatus : null);
         if (r.Failed && r.Status is null) status = null;
@@ -103,7 +104,7 @@ internal static class ResourceAggregator
             DurationMs = t?.Duration ?? r.ResponseEndMs ?? 0,
             StartMs = start,
             FromCache = fromCache,
-            ThirdParty = !UrlUtils.SameOrigin(r.Url, baseUrl),
+            ThirdParty = !UrlUtils.IsFirstParty(r.Url, baseUrl, firstPartyHosts),
             ContentEncoding = r.ContentEncoding,
             CacheControl = r.CacheControl,
             ContentType = r.ContentType,
@@ -111,7 +112,7 @@ internal static class ResourceAggregator
         return new Item(entry, r.Failed || status >= 400);
     }
 
-    private static Item FromTimingOnly(ResourceTiming t, string baseUrl)
+    private static Item FromTimingOnly(ResourceTiming t, string baseUrl, IReadOnlyList<string>? firstPartyHosts)
     {
         var entry = new ResourceEntry
         {
@@ -123,12 +124,12 @@ internal static class ResourceAggregator
             DurationMs = t.Duration,
             StartMs = t.StartTime,
             FromCache = t.TransferSize == 0 && t.DecodedBodySize > 0,
-            ThirdParty = !UrlUtils.SameOrigin(t.Name, baseUrl),
+            ThirdParty = !UrlUtils.IsFirstParty(t.Name, baseUrl, firstPartyHosts),
         };
         return new Item(entry, entry.Status >= 400);
     }
 
-    private static ApiCall ToApiCall(ObservedRequest r, ResourceTiming? t)
+    internal static ApiCall ToApiCall(ObservedRequest r, ResourceTiming? t)
     {
         long bytes = t is { EncodedBodySize: > 0 } ? (long)t.EncodedBodySize : r.ContentLength ?? 0;
         return new ApiCall
