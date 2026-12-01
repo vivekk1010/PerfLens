@@ -135,6 +135,12 @@ public sealed class LoginConfig
     public string? SuccessUrlPattern { get; set; }
     /// <summary>CSS selector that must be visible after login.</summary>
     public string? SuccessSelector { get; set; }
+    /// <summary>
+    /// Regex with named groups applied to the URL where login ended, e.g. <c>/ui/(?&lt;binding&gt;[a-z0-9]+)/</c>.
+    /// Each group becomes a <c>{{name}}</c> variable usable in page paths, journey start paths and Goto steps;
+    /// <c>{{login.finalUrl}}</c> is always available. For apps whose URL depends on how the session was opened.
+    /// </summary>
+    public string? CaptureFromUrl { get; set; }
     public int TimeoutMs { get; set; } = 30000;
 }
 
@@ -154,6 +160,8 @@ public enum LoginAction
     Type,
 }
 
+public enum WhenState { Visible, Attached }
+
 /// <summary>One scripted browser action, used by login steps and journey steps.</summary>
 public class LoginStep
 {
@@ -167,10 +175,14 @@ public class LoginStep
     /// <summary>Run the step only if this selector becomes visible within <see cref="WhenTimeoutMs"/>; otherwise skip it.</summary>
     public string? When { get; set; }
     public int WhenTimeoutMs { get; set; } = 5000;
+    /// <summary>What "present" means for <see cref="When"/>: Visible (default) or Attached (in the DOM, e.g. a hidden hover-menu entry).</summary>
+    public WhenState WhenState { get; set; } = WhenState.Visible;
     /// <summary>A failing optional step is logged and skipped instead of failing the sequence.</summary>
     public bool Optional { get; set; }
     /// <summary>Click/Hover without actionability checks (for hover-only menus and overlays).</summary>
     public bool Force { get; set; }
+    /// <summary>Click: dispatch the click event on the element directly, which also works on hidden elements (like element.click()).</summary>
+    public bool Dispatch { get; set; }
     /// <summary>Per-step timeout; defaults to the sequence's remaining time.</summary>
     public int? TimeoutMs { get; set; }
     /// <summary>Delay between key presses for Type.</summary>

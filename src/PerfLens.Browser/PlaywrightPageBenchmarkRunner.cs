@@ -61,6 +61,11 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
             }
             await CollectSessionCookiesAsync(session, output, progress, ct);
 
+            // Page paths may use {{name}} variables captured at login: resolve them now.
+            targets = ConfiguredTargets(config, session.Variables);
+            foreach (var t in targets.Where(t => UrlVariables.HasPlaceholders(t.Url)))
+                Warn(output, progress, $"Page {t.Name}: unresolved {{{{...}}}} placeholder in {t.Url} (set auth.login.captureFromUrl).");
+
             if (config.Crawl.Enabled)
             {
                 var configuredCanonical = targets
@@ -156,11 +161,11 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
         }));
     }
 
-    private static List<MeasurementTarget> ConfiguredTargets(PerfLensConfig config) =>
+    private static List<MeasurementTarget> ConfiguredTargets(PerfLensConfig config, IReadOnlyDictionary<string, string>? variables = null) =>
         config.Pages
             .Select(p => new MeasurementTarget(
                 string.IsNullOrWhiteSpace(p.Name) ? p.Path : p.Name,
-                UrlUtils.Resolve(config.Target.BaseUrl, p.Path),
+                UrlUtils.Resolve(config.Target.BaseUrl, variables is null ? p.Path : UrlVariables.Expand(p.Path, variables)),
                 PageSource.Configured,
                 0,
                 p))
@@ -175,6 +180,7 @@ public sealed class PlaywrightPageBenchmarkRunner : IPageBenchmarkRunner
             case AuthType.Login:
                 var outcome = await LoginAuthenticator.LoginAsync(session, config, outputDirectory, progress, output.Warnings, ct);
                 session.StorageState = outcome.StorageState;
+                if (outcome.Variables is not null) session.Variables = outcome.Variables;
                 session.SessionStorage = outcome.SessionStorage;
                 if (!outcome.Succeeded && !config.Auth.FailOnError) Warn(output, progress, "Continuing unauthenticated (set auth.failOnError: true to stop instead).");
                 return outcome.Error;

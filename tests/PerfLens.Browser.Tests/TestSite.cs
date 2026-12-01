@@ -120,7 +120,8 @@ public sealed class TestSite : IAsyncLifetime
             return Results.Redirect("/portal");
         });
         app.MapGet("/portal", (HttpContext ctx) => Html("Portal",
-            $"<h1 id=\"portal\">Portal</h1><p id=\"dealerName\">{ctx.Request.Cookies["dealer"]}</p>"));
+            $"<h1 id=\"portal\">Portal</h1><p id=\"dealerName\">{ctx.Request.Cookies["dealer"]}</p>" +
+            "<ul><li id=\"menuParts\">Parts<ul style=\"display:none\"><li><a id=\"menuCounter\" href=\"/workspace\">Counter</a></li></ul></li></ul>"));
 
         // Stores an app token in sessionStorage (like an SPA that keeps its token per tab).
         app.MapGet("/spa-login", () => Html("SPA login", """

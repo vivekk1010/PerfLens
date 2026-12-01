@@ -9,7 +9,8 @@ using PerfLens.Core.Utilities;
 namespace PerfLens.Browser.Internal;
 
 /// <summary>Outcome of a scripted login: storage state on success, otherwise the reason it failed.</summary>
-internal sealed record LoginOutcome(string? StorageState, Dictionary<string, Dictionary<string, string>> SessionStorage, string? Error)
+internal sealed record LoginOutcome(string? StorageState, Dictionary<string, Dictionary<string, string>> SessionStorage, string? Error,
+    Dictionary<string, string>? Variables = null)
 {
     public bool Succeeded => StorageState is not null;
 }
@@ -89,9 +90,12 @@ internal static class LoginAuthenticator
                 progress.Debug($"Captured sessionStorage for {string.Join(", ", sessionStorage.Keys)}");
             }
 
+            var variables = CaptureVariables(page.Url, login.CaptureFromUrl);
             var state = await context.StorageStateAsync();
-            progress.Info($"Login succeeded ({clock.ElapsedMilliseconds} ms).");
-            return new LoginOutcome(state, sessionStorage, null);
+            progress.Info($"Login succeeded ({clock.ElapsedMilliseconds} ms), ended on {UrlUtils.RedactSecrets(page.Url)}.");
+            foreach (var (k, v) in variables.Where(kv => kv.Key != UrlVariables.FinalUrl))
+                progress.Info($"Captured {{{{{k}}}}} = {v}");
+            return new LoginOutcome(state, sessionStorage, null, variables);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -105,6 +109,19 @@ internal static class LoginAuthenticator
         {
             await BrowserSession.CloseQuietlyAsync(context);
         }
+    }
+
+    internal static Dictionary<string, string> CaptureVariables(string finalUrl, string? pattern)
+    {
+        var vars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [UrlVariables.FinalUrl] = finalUrl };
+        if (string.IsNullOrWhiteSpace(pattern)) return vars;
+        var rx = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+        var m = rx.Match(finalUrl);
+        if (!m.Success)
+            throw new InvalidOperationException($"auth.login.captureFromUrl '{pattern}' did not match the URL login ended on ({UrlUtils.RedactSecrets(finalUrl)}).");
+        foreach (var name in rx.GetGroupNames().Where(n => !int.TryParse(n, out _)))
+            if (m.Groups[name].Success) vars[name] = m.Groups[name].Value;
+        return vars;
     }
 
     private static async Task CaptureSessionStorageAsync(IPage page, Dictionary<string, Dictionary<string, string>> into)

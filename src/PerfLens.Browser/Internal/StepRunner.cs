@@ -26,15 +26,17 @@ internal static class StepRunner
     /// <param name="remaining">Time left for the whole sequence (ms); a step's own timeoutMs wins when set.</param>
     /// <param name="onSkipped">Called with a reason when the step was skipped (when-selector absent or optional step failed).</param>
     public static async Task<StepOutcome> RunAsync(
-        IPage page, LoginStep step, string baseUrl, Func<float> remaining, Action<string> onSkipped, CancellationToken ct)
+        IPage page, LoginStep step, string baseUrl, Func<float> remaining, Action<string> onSkipped, CancellationToken ct,
+        Func<string, string>? expand = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!string.IsNullOrWhiteSpace(step.When))
         {
             var waitMs = (float)Math.Min(Math.Max(0, step.WhenTimeoutMs), remaining());
-            if (!await IsVisibleWithinAsync(page, step.When, waitMs))
+            var state = step.WhenState == WhenState.Attached ? WaitForSelectorState.Attached : WaitForSelectorState.Visible;
+            if (!await IsPresentWithinAsync(page, step.When, waitMs, state))
             {
-                onSkipped($"'{step.When}' not visible within {waitMs:F0} ms");
+                onSkipped($"'{step.When}' not {(state == WaitForSelectorState.Attached ? "present" : "visible")} within {waitMs:F0} ms");
                 return StepOutcome.Skipped;
             }
         }
@@ -42,7 +44,7 @@ internal static class StepRunner
         float timeout = step.TimeoutMs is { } t ? Math.Min(t, Math.Max(1, remaining())) : remaining();
         try
         {
-            await ExecuteAsync(page, step, baseUrl, timeout, ct);
+            await ExecuteAsync(page, step, baseUrl, timeout, ct, expand);
             return StepOutcome.Ran;
         }
         catch (Exception ex) when (step.Optional && ex is not OperationCanceledException)
@@ -53,7 +55,7 @@ internal static class StepRunner
         }
     }
 
-    private static async Task ExecuteAsync(IPage page, LoginStep step, string baseUrl, float timeout, CancellationToken ct)
+    private static async Task ExecuteAsync(IPage page, LoginStep step, string baseUrl, float timeout, CancellationToken ct, Func<string, string>? expand)
     {
         switch (step.Action)
         {
@@ -62,6 +64,9 @@ internal static class StepRunner
                 break;
             case LoginAction.Type:
                 await Locate(page, step).PressSequentiallyAsync(step.Value ?? "", new LocatorPressSequentiallyOptions { Delay = Math.Max(0, step.DelayMs), Timeout = timeout });
+                break;
+            case LoginAction.Click when step.Dispatch:
+                await Locate(page, step).DispatchEventAsync("click", null, new LocatorDispatchEventOptions { Timeout = timeout });
                 break;
             case LoginAction.Click:
                 await Locate(page, step).ClickAsync(new LocatorClickOptions { Timeout = timeout, Force = step.Force });
@@ -92,7 +97,7 @@ internal static class StepRunner
                 break;
             case LoginAction.Goto:
                 if (string.IsNullOrWhiteSpace(step.Value)) throw new ArgumentException("Goto step requires a URL in 'value'.");
-                await page.GotoAsync(UrlUtils.Resolve(baseUrl, step.Value), new PageGotoOptions { Timeout = timeout, WaitUntil = WaitUntilState.Load });
+                await page.GotoAsync(UrlUtils.Resolve(baseUrl, expand is null ? step.Value : expand(step.Value)), new PageGotoOptions { Timeout = timeout, WaitUntil = WaitUntilState.Load });
                 break;
             case LoginAction.Wait:
                 var ms = int.TryParse(step.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : 1000;
@@ -114,11 +119,15 @@ internal static class StepRunner
     }
 
     /// <summary>Waits for a visible match without throwing; false on timeout.</summary>
-    public static async Task<bool> IsVisibleWithinAsync(IPage page, string selector, float timeoutMs)
+    public static Task<bool> IsVisibleWithinAsync(IPage page, string selector, float timeoutMs) =>
+        IsPresentWithinAsync(page, selector, timeoutMs, WaitForSelectorState.Visible);
+
+    /// <summary>Waits for a match in the given state without throwing; false on timeout.</summary>
+    public static async Task<bool> IsPresentWithinAsync(IPage page, string selector, float timeoutMs, WaitForSelectorState state)
     {
         try
         {
-            await page.Locator(selector).First.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible, Timeout = Math.Max(1, timeoutMs) });
+            await page.Locator(selector).First.WaitForAsync(new LocatorWaitForOptions { State = state, Timeout = Math.Max(1, timeoutMs) });
             return true;
         }
         catch (TimeoutException) { return false; }

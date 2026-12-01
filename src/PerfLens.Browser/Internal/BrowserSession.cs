@@ -33,6 +33,11 @@ internal sealed class BrowserSession : IAsyncDisposable
     /// <summary>Playwright storage state (JSON) applied to every authenticated context; null = unauthenticated.</summary>
     public string? StorageState { get; set; }
 
+    /// <summary>{{name}} variables captured at login (login.finalUrl plus auth.login.captureFromUrl groups).</summary>
+    public Dictionary<string, string> Variables { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string Expand(string value) => UrlVariables.Expand(value, Variables);
+
     /// <summary>origin → sessionStorage items captured at login; restored into every authenticated context.</summary>
     public Dictionary<string, Dictionary<string, string>> SessionStorage { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

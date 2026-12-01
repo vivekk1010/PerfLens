@@ -65,6 +65,48 @@ public sealed class RobustnessTests(TestSite site) : IDisposable
     }
 
     [Fact]
+    public async Task Hidden_menu_link_is_found_with_attached_when_and_clicked_with_dispatch()
+    {
+        var login = DealerLogin();
+        login.SuccessSelector = "#ws";
+        // Visible-only 'when' skips the hidden menu entry...
+        login.Steps.Add(new LoginStep { Action = LoginAction.Click, Selector = "#menuCounter", When = "#menuCounter", WhenTimeoutMs = 300 });
+        // ...attached 'when' finds it, and a dispatched click follows the link although it is hidden.
+        login.Steps.Add(new LoginStep { Action = LoginAction.Click, Selector = "#menuCounter", When = "#menuCounter", WhenState = WhenState.Attached, WhenTimeoutMs = 2000, Dispatch = true });
+        var config = Config(new PageConfig { Name = "Workspace", Path = "/workspace", WaitForSelector = "#ws" });
+        config.Auth = new AuthConfig { Type = AuthType.Login, Login = login, FailOnError = true };
+
+        var output = await RunAsync(config);
+
+        Assert.Empty(output.Warnings);
+        Assert.True(Assert.Single(Assert.Single(output.Pages).Iterations).Success);
+        Assert.Contains(_progress.Messages, m => m.Contains("'#menuCounter' not visible"));
+    }
+
+    [Fact]
+    public async Task Variables_captured_from_the_login_url_resolve_page_and_journey_paths()
+    {
+        var login = DealerLogin();
+        login.CaptureFromUrl = @"/(?<area>portal)$";
+        var config = Config(new PageConfig { Name = "Area", Path = "/{{area}}", WaitForSelector = "#portal" });
+        config.Auth = new AuthConfig { Type = AuthType.Login, Login = login, FailOnError = true };
+        config.Journeys.Add(new JourneyConfig
+        {
+            Name = "Go back", StartPath = "/workspace", WaitForSelector = "#ws",
+            Steps = { new JourneyStep { Name = "Open area", Measure = true, Action = LoginAction.Goto, Value = "{{login.finalUrl}}", WaitForSelector = "#portal" } },
+        });
+
+        var output = await RunAsync(config);
+
+        Assert.Empty(output.Warnings);
+        var page = Assert.Single(output.Pages);
+        Assert.EndsWith("/portal", page.Url);
+        Assert.True(Assert.Single(page.Iterations).Success);
+        Assert.True(Assert.Single(Assert.Single(output.Journeys).Iterations).Success);
+        Assert.Contains(_progress.Messages, m => m.Contains("Captured {{area}} = portal"));
+    }
+
+    [Fact]
     public async Task Failed_login_with_failOnError_marks_pages_and_journeys_unavailable()
     {
         var config = Config(new PageConfig { Name = "Portal", Path = "/portal" });

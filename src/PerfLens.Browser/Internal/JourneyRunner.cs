@@ -22,7 +22,9 @@ internal sealed class JourneyRunner(BrowserSession session, PerfLensConfig confi
 
     public async Task<JourneyResult> RunAsync(JourneyConfig journey, int position, int total, string slug, CancellationToken ct)
     {
-        var startUrl = UrlUtils.Resolve(config.Target.BaseUrl, journey.StartPath);
+        var startUrl = UrlUtils.Resolve(config.Target.BaseUrl, session.Expand(journey.StartPath));
+        if (UrlVariables.HasPlaceholders(startUrl))
+            progress.Warn($"Journey {journey.Name}: unresolved {{{{...}}}} placeholder in startPath (set auth.login.captureFromUrl).");
         var result = new JourneyResult { Name = journey.Name, Description = journey.Description, StartUrl = UrlUtils.RedactSecrets(startUrl) };
         var signedOut = SignedOutDetector.Compile(config.Auth.SignedOutUrlPatterns, journey.FailIfUrlMatches);
         var secrets = journey.Steps.Where(s => s.Action == LoginAction.Fill && !string.IsNullOrEmpty(s.Value)).Select(s => s.Value!).ToList();
@@ -106,7 +108,7 @@ internal sealed class JourneyRunner(BrowserSession session, PerfLensConfig confi
                 var clock = Stopwatch.StartNew();
                 var stepName = current;
                 var outcome = await StepRunner.RunAsync(page, step, config.Target.BaseUrl, () => timeout,
-                    reason => progress.Debug($"Journey {journey.Name}: step '{stepName}' skipped: {reason}"), ct);
+                    reason => progress.Debug($"Journey {journey.Name}: step '{stepName}' skipped: {reason}"), ct, session.Expand);
                 if (outcome == StepOutcome.Skipped) continue;
 
                 await WaitReadyAsync(page, step.WaitForSelector, step.WaitForHiddenSelector, step.WaitForUrl, step.WaitForNetworkIdle, step.WaitForFunction, timeout);

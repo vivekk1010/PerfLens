@@ -204,6 +204,7 @@ public static partial class ConfigLoader
         {
             for (int i = 0; i < login.Steps.Count; i++) ValidateStep(login.Steps[i], $"auth.login.steps[{i}]", errors);
             if (login.SuccessUrlPattern is { } successRx) ValidateRegexes([successRx], "auth.login.successUrlPattern", errors);
+            if (login.CaptureFromUrl is { } captureRx) ValidateRegexes([captureRx], "auth.login.captureFromUrl", errors);
         }
 
         switch (c.Auth.Type)

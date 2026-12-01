@@ -1117,7 +1117,19 @@ These options exist for line-of-business apps that sign in through a portal, swi
 | `WaitForUrl` | `value` (regex) | e.g. `^(?!.*select-tenant)` to wait until a page is left |
 | `WaitForNetworkIdle`, `Wait` | – / `value` ms | |
 
-Every step also takes `when` (run only if that selector becomes visible within `whenTimeoutMs`, default 5000; otherwise skip, e.g. a second sign-in that only some sessions show), `optional: true` (failure is logged and skipped) and `timeoutMs`.
+Every step also takes `when` (run only if that selector becomes visible within `whenTimeoutMs`, default 5000; otherwise skip, e.g. a second sign-in that only some sessions show), `whenState: Attached` (the `when` selector only has to exist, e.g. an entry of a hover menu that is hidden until hovered), `optional: true` (failure is logged and skipped) and `timeoutMs`. `Click` also takes `dispatch: true`, which dispatches the click on the element directly (like `element.click()`) and so works on hidden menu links.
+
+`auth.login.captureFromUrl` is a regex with named groups applied to the URL where login ended. Each group becomes a `{{name}}` variable for page paths, journey `startPath` and `Goto` values; `{{login.finalUrl}}` is always set. Use it when the app's URL depends on how the session was opened, e.g. a binding or tenant segment that has its own session:
+
+```yaml
+auth:
+  login:
+    captureFromUrl: "/ui/(?<binding>[a-z0-9]+)/(?<tenant>\\d+)"
+pages:
+  - { name: Dashboard, path: "/ui/{{binding}}/{{tenant}}/" }
+```
+
+Login fails when the pattern does not match, so a wrong URL is caught before anything is measured.
 
 `auth` options:
 
